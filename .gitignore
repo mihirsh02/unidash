@@ -1,0 +1,78 @@
+# The Go agent's Windows builds.
+/agent/*.exe
+
+# Build output and dependencies
+node_modules/
+dist/
+# agent/dist is built (agent/build.sh), but the folder is kept so the API
+# image builds before it has been - Dockerfile.api copies it.
+!/agent/dist/
+/agent/dist/*
+!/agent/dist/.keep
+.venv/
+__pycache__/
+*.py[cod]
+
+# ---------------------------------------------------------------------------
+# Secrets. Every entry below was found in the working tree holding a LIVE
+# production value, not a placeholder:
+#
+#   backend/.env.local              UNIDASH_SECRET_KEY, UNIDASH_WEBHOOK_TOKEN
+#   certs/unidash.key               the TLS private key
+#   prometheus/secrets/*            the Alertmanager webhook token
+#
+# On a server they are the live configuration; in a developer's checkout
+# they are conveniences - which is exactly how they get committed without
+# anyone meaning to. The .example files beside them are the ones to commit.
+#
+# The container stack keeps its secrets in the `settings` Docker volume, not
+# in these paths, and its .env holds nothing secret any more. The entries stay:
+# the dev servers and old checkouts still use them.
+# ---------------------------------------------------------------------------
+.env
+.env.local
+.env.*.local
+backend/.env.local
+certs/
+prometheus/secrets/
+!prometheus/secrets.example/
+!.env.example
+
+# CI output and caches.
+backend/test-reports/
+.npm/
+.cache/
+
+# Runtime state, not source: the inventory, the mirrors, the trash.
+backend/data/
+# The file_sd document the API rewrites on every inventory change - the live
+# fleet's addresses and server ids. The directory is kept (Prometheus is
+# pointed at it) but never its contents.
+prometheus/targets/*
+!prometheus/targets/.gitkeep
+# The throwaway env file deploy/compose/smoke.sh writes and deletes.
+.env.smoke
+*.mirror.json
+*.mirror.json.bak
+
+# Backups
+backups/
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# A retired trial stack's settings (secrets), kept locally only.
+.env.trial
+
+# Working notes kept locally, not in the repository
+improvement-scope.md
+
+# Offline agent bundles and their download cache (tools/build_agent_bundles.py)
+build/
+coverage-totals/
+frontend-test.log
+backend/.coverage

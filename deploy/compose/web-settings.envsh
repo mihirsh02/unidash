@@ -1,0 +1,25 @@
+# Sourced (not run) by the nginx image's entrypoint, before the 40-4x scripts,
+# as /docker-entrypoint.d/39-unidash-settings.envsh. It exports the web
+# settings from the settings volume (web/web.env, mounted at /etc/unidash) so
+# web-tls.sh, web-allow.sh and web-host.sh see them. With no file, those
+# scripts' own defaults stand.
+#
+# Read line by line, never sourced itself: only UNIDASH_* names are taken,
+# and a value is never evaluated.
+
+if [ -r /etc/unidash/web.env ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|'#'*) continue ;;
+      UNIDASH_*=*)
+        key=${line%%=*}
+        value=${line#*=}
+        case "$key" in
+          *[!A-Z0-9_]*) continue ;;
+        esac
+        export "$key=$value"
+        ;;
+    esac
+  done < /etc/unidash/web.env
+  echo "unidash-settings: web settings from the settings volume"
+fi

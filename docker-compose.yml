@@ -1,0 +1,883 @@
+# UniDash as nine containers on one private network: PostgreSQL, the API,
+# Prometheus, Alertmanager, the web front (nginx, TLS), a scheduler that
+# takes the nightly backup and runs the weekly restore drill, an SNMP
+# exporter that asks the network devices for their figures, an events
+# receiver that hears what they say on their own (SNMP traps, syslog), and
+# control, which restarts the others when the admin panel asks.
+#
+#   docker compose build
+#   docker compose run --rm settings-init   # first run creates every secret itself
+#   docker compose up -d                    # (on a new volume, `up` alone fails: Docker
+#                                           # creates every container before settings-init
+#                                           # has made the settings subpaths they mount)
+#   (create the first admin - see below)
+#   open https://unidash.crimsoni.com
+#
+# docs/containers.md ("Containers") is the walk-through; OPERATIONS.md is day two.
+#
+# SETTINGS. Once started, the stack depends on nothing on the host. Every
+# setting and secret lives in the `settings` Docker volume and every
+# configuration file is baked into an image - so deleting this checkout, or
+# any other folder, cannot break a running stack or the next restart. (The
+# previous layout bind-mounted .env, certs/ and prometheus/secrets/ from the
+# host; on 2026-09-23 that folder was deleted under a running stack and Cliq
+# alerts stopped at once.) The volume is managed from inside the stack:
+#
+#   docker compose run --rm settings show                     # what is set
+#   docker compose run --rm settings set web UNIDASH_ALSO_SERVE 172.23.4.109
+#   docker compose run --rm -T settings put web/tls/unidash.crt < fullchain.pem
+#   docker compose run --rm -T settings put web/tls/unidash.key < privkey.pem
+#   docker compose restart web                                # to apply (settings
+#                                                             # are read at start)
+#
+# deploy/compose/settings.py documents every file in the volume. A .env beside
+# this file is now optional and holds nothing secret: published ports,
+# UNIDASH_VERSION, COMPOSE_FILE (.env.compose.example).
+#
+# HTTPS. web terminates TLS on 443 and redirects 80 to it, with the
+# certificate in the settings volume (web/tls/unidash.crt + .key); with none
+# there it makes a 30-day SELF-SIGNED certificate so the stack still starts,
+# and says so on every start. The real certificate for unidash.crimsoni.com is
+# the route in deploy/CERTIFICATE.md. After replacing it: docker compose restart web.
+#
+# ONE URL. The site answers as UNIDASH_HOSTNAME and as any name or address in
+# UNIDASH_ALSO_SERVE (web/web.env); every other name that reaches it is
+# redirected to UNIDASH_HOSTNAME (deploy/compose/web-host.sh).
+#
+# WHO CAN REACH IT. Only 172.23.4.0/24 and 172.23.5.0/24 by default -
+# UNIDASH_ALLOWED_NETS in web/web.env changes the list. Everyone else gets 403
+# from nginx. On a Linux host Docker hands nginx each browser's real address.
+# Docker Desktop (Windows, macOS) does not: every browser arrives from Docker's
+# gateway. There, add the gateway to UNIDASH_ALLOWED_NETS, restrict ports 80/443
+# with the host firewall instead, and set UNIDASH_RATE_LIMIT=0 in api/api.env.
+# On a Linux host (cloud or physical) undo both. Behind a load balancer that terminates
+# TLS, UNIDASH_TRUSTED_PROXIES in web/web.env names it, and nginx takes the
+# client from its X-Forwarded-For (OPERATIONS.md, "A Linux host (cloud or physical)").
+#
+# THE FIRST ADMIN. The setup page only accepts a request from the API's own
+# host, which a browser never is here. Claim the account from inside:
+#
+#   docker compose run --rm -w /srv/backend api python -m app.users create-admin <name>
+#
+# `run`, not `exec`: `run` goes through the image's entrypoint, which loads the
+# settings volume (the database URL is in there); `exec` skips it, and the
+# command then finds no database.
+#
+# What talks to what: the browser reaches only `web`; `web` proxies /api to the
+# API and gates /prom and /alertmanager behind an admin session; the API
+# reaches postgres, prometheus and alertmanager by service name; Alertmanager
+# posts to the API's Cliq relay; Prometheus scrapes the API, Alertmanager and
+# itself, and the web front's status port (8081, never published). The fleet
+# is scraped by Prometheus directly, except network devices: Prometheus asks
+# snmp-exporter (9116, never published), which asks the device over SNMP,
+# UDP 161. The devices in turn send traps and syslog to `events`, which
+# writes them to postgres and is scraped by Prometheus on 9465 (never
+# published). Two services publish ports: `web` 80 (the redirect) and 443
+# (the site), TCP; and `events` 162 (traps) and 514 (syslog), UDP - the host
+# ports UNIDASH_TRAP_PORT and UNIDASH_SYSLOG_PORT in .env change. `control`
+# talks only to postgres (the admin panel's requests) and to the Docker
+# socket, and listens on nothing.
+#
+# THE DATABASE has two roles: the superuser (postgres/superuser in the settings
+# volume, default `postgres`), used only by the restore drill; and unidash_app,
+# which owns the `unidash` database and nothing else, and which the API, the
+# backup and restore.py connect as. postgres-init/ creates it on a new volume.
+#
+# BACKUPS are automatic: `scheduler` takes a verified backup daily - database,
+# inventory AND the settings volume, so a backup is a secret, plus Prometheus's
+# history (a TSDB snapshot) and Alertmanager's silences - runs the restore
+# drill weekly and a whole-stack restore rehearsal monthly (deploy/scheduler.py),
+# into the `backups` volume, and records the outcome in the `opsstatus` volume
+# the API reads. OPERATIONS.md, "Backups", lists what a run contains. A run missed
+# while the host was off is caught up when it is back; a gap in the
+# scheduler's heartbeat is recorded as downtime and reported afterwards
+# (UniDashWasDown). With UNIDASH_BACKUP_KEY set in ops/ops.env the settings go
+# into each run encrypted. To also copy every run to a second disk the host has
+# mounted, add deploy/compose/backup-share.yml to COMPOSE_FILE in .env (see
+# that file).
+# By hand, under the `ops` profile so they never start with the stack:
+#
+#   docker compose run --rm backup     # a backup now, recorded like a scheduled one
+#   docker compose run --rm drill      # the restore drill now
+#   docker compose run --rm rehearsal  # the whole-stack restore rehearsal now
+#   docker compose run --rm restore --latest [--confirm]   # see OPERATIONS.md first
+#   docker compose run --rm restore-history --latest --prometheus --alertmanager [--confirm]
+#
+# IMAGES. Third-party images are pinned by digest (the tag is beside each).
+# The ones built here are tagged ${UNIDASH_VERSION:-latest} and carry the git
+# revision they were built from (UNIDASH_REVISION) as the OCI labels
+# org.opencontainers.image.version / .revision; the API also reports the
+# version at /api/version. `python tools/release.py --write-env` sets both in
+# .env as <date>-<short sha>; the previous tag stays on the host to roll back
+# to: `python tools/release.py --list` shows the tags, `--rollback <tag>`
+# points .env at one (OPERATIONS.md, "Upgrading and rolling back"). On the
+# Linux server, the Jenkinsfile's Deploy stage does all of this whenever
+# master moves, and rolls back when the new build is not healthy
+# (OPERATIONS.md, "Continuous deployment from master").
+#
+# PROJECT NAME. `name: unidash-prod` below is the name the production stack
+# has always run under (its volumes are unidash-prod_settings and so on), so
+# a plain `docker compose ...` from any checkout reaches it. It used to say
+# `unidash`, and every documented command then addressed an empty project.
+#
+# HARDENING, for every service: no-new-privileges, a log size cap, a memory
+# and CPU ceiling, and every Linux capability dropped. web and postgres get
+# back only the few their entrypoints need to start as root and step down.
+#
+# Every service also has a READ-ONLY root filesystem and a PID limit. What a
+# service writes goes to its volumes, or to a size-capped tmpfs listed beside
+# it with the reason - so a startup that fails with "Read-only file system"
+# names a path, and that path should be one of these:
+#
+#   postgres   /var/run/postgresql (the socket and its lock), /tmp
+#   api        /tmp (nothing measured writes there; a cap, not an EROFS, if a
+#              library ever does)
+#   prometheus /tmp (likewise); its data is the promdata volume
+#   alertmanager /tmp (likewise); its data is the amdata volume
+#   web        /run (nginx.pid, and /run/unidash: the TLS copy, the allowlist,
+#              the host map, the status map, the HSTS include), /var/cache/nginx
+#              (nginx's client- and proxy-buffer spool), /tmp
+#   scheduler and the ops jobs: /tmp (the rehearsal's restored settings and
+#              inventory, removed when it ends)
+#   events     /tmp (likewise: a guard; it writes only to postgres)
+#   snmp-exporter /tmp (a guard)
+#   control    /tmp (1 MB: its heartbeat file, /tmp/control-beat)
+#   settings tools: /tmp
+#
+# PID limits are what a fork bomb or a thread leak runs into before the host
+# does. Each is several times the service's measured count (docker stats, idle:
+# api 35, postgres 10, web 9, prometheus 8, alertmanager 8, scheduler 1;
+# events, snmp-exporter and control are counted from their code, not yet
+# measured): see each service for
+# the reasoning.
+
+name: unidash-prod
+
+# json-file, capped: 5 x 10 MB per container. Docker's default is uncapped,
+# and a crash-looping service can fill the host's disk with its own logs.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+# Merged into every service (see HARDENING above). A service that needs a
+# capability back lists it in its own cap_add.
+x-hardened: &hardened
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  read_only: true
+
+# Where the stack's parts are - structural, so set here and not in the
+# settings volume (a value compose sets wins over a settings file).
+x-api-env: &api-env
+  UNIDASH_PROM_URL: http://prometheus:9090
+  UNIDASH_ALERTMANAGER_URL: http://alertmanager:9093
+
+# The backup jobs: database URLs and schedule from ops/ops.env (TZ there sets
+# the local time UNIDASH_BACKUP_TIME and the drill's day are read in).
+x-ops-env: &ops-env
+  <<: *api-env
+  UNIDASH_SETTINGS: /run/unidash/ops/ops.env
+  UNIDASH_OPS_STATUS_FILE: /ops/status.json
+
+x-ops-settings: &ops-settings
+  type: volume
+  source: settings
+  target: /run/unidash/ops
+  read_only: true
+  volume:
+    subpath: ops
+
+# The backup: the inventory to read, the backups to write, the status file to
+# record in, and the whole settings volume - without its passwords a restored
+# database cannot be opened (deploy/backup.py). And Prometheus's and
+# Alertmanager's data, both READ-ONLY: the backup asks Prometheus for a TSDB
+# snapshot and archives it from here, and copies Alertmanager's `silences` and
+# `nflog` files. Read-only because the backup never changes either: the
+# snapshot is removed afterwards by Prometheus's own user (it owns the files,
+# 0755 directories that uid 10001 could not delete from anyway - see
+# deploy/compose/prometheus-entry.sh), so a mistake here cannot touch the TSDB.
+x-backup-volumes: &backup-volumes
+  - data:/data:ro
+  - backups:/backups
+  - opsstatus:/ops
+  - *ops-settings
+  - settings:/settings-snapshot:ro
+  - promdata:/prometheus-data:ro
+  - amdata:/alertmanager-data:ro
+
+x-backup-env: &backup-env
+  <<: *ops-env
+  UNIDASH_SETTINGS_SNAPSHOT: /settings-snapshot
+  UNIDASH_PROM_DATA_DIR: /prometheus-data
+  UNIDASH_ALERTMANAGER_DATA_DIR: /alertmanager-data
+
+# Scratch space for the operational scripts: the rehearsal restores a run's
+# settings and inventory here, and removes them when it ends. In memory, so
+# the restored secrets never touch a disk.
+x-ops-tmp: &ops-tmp
+  - /tmp:size=64m
+
+# Everything waits for the settings volume to be complete.
+x-after-settings: &after-settings
+  settings-init:
+    condition: service_completed_successfully
+
+# The settings tool: files only, it talks to nothing.
+x-settings-tool: &settings-tool
+  <<: *hardened
+  image: unidash-api:${UNIDASH_VERSION:-latest}
+  network_mode: none
+  volumes:
+    - settings:/settings
+  tmpfs:
+    - /tmp:size=8m
+  healthcheck:
+    disable: true
+  mem_limit: 64m
+  cpus: 0.25
+  # One Python process, which starts no others.
+  pids_limit: 32
+
+# The on-demand operations (the `ops` profile): one run, then gone.
+x-ops-job: &ops-job
+  <<: *hardened
+  image: unidash-api:${UNIDASH_VERSION:-latest}
+  profiles: [ops]
+  environment: *ops-env
+  tmpfs: *ops-tmp
+  healthcheck:
+    disable: true
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks: [unidash]
+  mem_limit: 256m
+  cpus: 0.5
+  # The same work as the scheduler's jobs, so the same limit (see scheduler).
+  pids_limit: 256
+
+services:
+  # Creates whatever is missing in the settings volume - fresh secrets on a new
+  # install - and makes the derived values agree. Never replaces a value.
+  # Runs to completion before anything else starts.
+  settings-init:
+    <<: *settings-tool
+    command: ["python", "deploy/compose/settings.py", "init"]
+    restart: "no"
+
+  # The same tool by hand: docker compose run --rm settings <show|set|put|rotate>.
+  settings:
+    <<: *settings-tool
+    profiles: [ops]
+    entrypoint: ["python", "/srv/deploy/compose/with_settings.py", "python", "deploy/compose/settings.py"]
+    command: ["show"]
+
+  postgres:
+    # postgres:18-alpine, with the app-role script baked in.
+    build:
+      context: .
+      labels: &build-labels
+        org.opencontainers.image.version: ${UNIDASH_VERSION:-latest}
+        org.opencontainers.image.revision: ${UNIDASH_REVISION:-unknown}
+      dockerfile_inline: |
+        FROM postgres:18-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
+        COPY --chmod=755 deploy/compose/postgres-init/ /docker-entrypoint-initdb.d/
+    image: unidash-postgres:${UNIDASH_VERSION:-latest}
+    environment:
+      POSTGRES_DB: unidash
+      # The image reads the *_FILE forms itself; the files are in the
+      # settings volume (postgres/), mounted below.
+      POSTGRES_USER_FILE: /run/unidash/superuser
+      POSTGRES_PASSWORD_FILE: /run/unidash/superuser_password
+      POSTGRES_APP_USER: unidash_app
+      POSTGRES_APP_PASSWORD_FILE: /run/unidash/app_password
+    volumes:
+      # /var/lib/postgresql, NOT .../data: from 18 the image keeps its data in a
+      # versioned subdirectory of this path (so `pg_upgrade --link` works
+      # across a major version) and refuses to start at all if anything is
+      # mounted at the old .../data location.
+      - pgdata:/var/lib/postgresql
+      - type: volume
+        source: settings
+        target: /run/unidash
+        read_only: true
+        volume:
+          subpath: postgres
+    # The server's socket and its lock file (also the first-start entrypoint's
+    # temporary server), and the conventional scratch space. Everything else
+    # it writes is in pgdata; shared memory is /dev/shm, which Docker provides
+    # apart from the root filesystem.
+    tmpfs:
+      - /var/run/postgresql:size=8m
+      - /tmp:size=16m
+    depends_on: *after-settings
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d unidash -U \"$$(cat /run/unidash/superuser)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [unidash]
+    restart: unless-stopped
+    <<: *hardened
+    # The entrypoint starts as root, fixes ownership of the data directory and
+    # steps down to the postgres user: those five, and nothing else.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    mem_limit: 512m
+    cpus: 1.0
+    # A process per connection: max_connections (100) plus the background
+    # workers (10 idle), with room for the drill's and the rehearsal's
+    # restores beside a busy API.
+    pids_limit: 512
+
+  api:
+    build:
+      context: .
+      dockerfile: deploy/compose/Dockerfile.api
+      # Baked in: the API reports the version (/api/version, the build_info
+      # metric) and the image carries both as OCI labels.
+      args: &build-args
+        UNIDASH_VERSION: ${UNIDASH_VERSION:-latest}
+        UNIDASH_REVISION: ${UNIDASH_REVISION:-unknown}
+    image: unidash-api:${UNIDASH_VERSION:-latest}
+    # Its settings and secrets come from api/api.env in the settings volume,
+    # loaded by the image's launcher (deploy/compose/with_settings.py). Only
+    # the structural values are set here, and those win over the file.
+    environment:
+      <<: *api-env
+      UNIDASH_SETTINGS: /run/unidash/api/api.env
+      # Every browser request arrives over HTTPS, so the cookie is Secure.
+      UNIDASH_COOKIE_SECURE: "1"
+      UNIDASH_METRICS_TOKEN_FILE: /run/unidash/prometheus/metrics_token
+      UNIDASH_OPS_STATUS_FILE: /ops/status.json
+      # The host ports `events` is published on, so the device page's Events
+      # panel tells an operator the ports a device must send to.
+      UNIDASH_TRAP_PORT: ${UNIDASH_TRAP_PORT:-162}
+      UNIDASH_SYSLOG_PORT: ${UNIDASH_SYSLOG_PORT:-514}
+      # Server activity past its 30 days (backend/app/activity.py), monthly
+      # downloads on Admin > Archives: a folder on the host, outside Docker's
+      # volumes, so it outlives them and can be read and copied as files.
+      UNIDASH_ACTIVITY_ARCHIVE_DIR: /archive
+    # The web service is the only proxy, at the fixed address below, so it is
+    # the only source of X-Forwarded-For the API believes. Never '*'. Behind a
+    # load balancer this still stays as it is: nginx takes the client from the
+    # balancer's header (UNIDASH_TRUSTED_PROXIES in web/web.env) and hands the
+    # API exactly one address, so there is only ever one proxy to trust here.
+    command:
+      ["python", "-m", "uvicorn", "app.main:app", "--app-dir", "backend",
+       "--host", "0.0.0.0", "--port", "8000", "--workers", "1",
+       "--proxy-headers", "--forwarded-allow-ips", "172.28.0.10"]
+    volumes:
+      - data:/data
+      - targets:/targets
+      - opsstatus:/ops:ro
+      # Owned by uid 10001 (the API's user) on the host: see OPERATIONS.md,
+      # "Activity archives".
+      - ${UNIDASH_ARCHIVE_HOST_DIR:-/opt/unidash-archived-data}:/archive
+      - type: volume
+        source: settings
+        target: /run/unidash/api
+        read_only: true
+        volume:
+          subpath: api
+      # The token Prometheus scrapes /api/metrics with.
+      - type: volume
+        source: settings
+        target: /run/unidash/prometheus
+        read_only: true
+        volume:
+          subpath: prometheus
+    tmpfs:
+      - /tmp:size=16m
+    depends_on:
+      <<: *after-settings
+      postgres:
+        condition: service_healthy
+    networks: [unidash]
+    restart: unless-stopped
+    <<: *hardened
+    # argon2 takes 64 MiB per sign-in by design; this leaves room for a few at once.
+    mem_limit: 512m
+    cpus: 1.0
+    # Threads count: the sync-route pool is raised to 100 (app/main.py,
+    # lifespan), plus five timers and uvicorn's own. 35 idle.
+    pids_limit: 256
+
+  prometheus:
+    # prom/prometheus:v3.15.0, with its configuration and rules baked in.
+    build:
+      context: .
+      labels: *build-labels
+      dockerfile_inline: |
+        FROM prom/prometheus:v3.15.0@sha256:efd719c99d83b060d9daefdcf00360461adf279f45ef5391f8d111892118753e
+        COPY deploy/compose/prometheus.yml /etc/prometheus/prometheus.yml
+        COPY prometheus/alert.rules.yml /etc/prometheus/alert.rules.yml
+        COPY --chmod=755 deploy/compose/prometheus-entry.sh /bin/unidash-prometheus
+        ENTRYPOINT ["/bin/unidash-prometheus"]
+    image: unidash-prometheus:${UNIDASH_VERSION:-latest}
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROM_RETENTION:-30d}
+      # And a ceiling on disk, whichever comes first: a fleet that churns
+      # series (per-process ids, short-lived processes) expires its oldest
+      # days instead of filling the disk and stopping Prometheus. 100 GB is a
+      # quarter of the server's 457 GB disk; ~400 MB is used at 6 hosts.
+      - --storage.tsdb.retention.size=${PROM_RETENTION_SIZE:-100GB}
+      # Served under /prom/ by web (which strips the prefix), so links in
+      # alerts and the UI's own URLs use the one public address.
+      - --web.external-url=https://${UNIDASH_HOSTNAME:-unidash.crimsoni.com}/prom/
+      - --web.route-prefix=/
+      # No --web.enable-lifecycle: /-/reload and /-/quit stay off, which is the
+      # default. (It is a bare flag; `=false` is a parse error that stops
+      # Prometheus from starting.)
+      #
+      # The admin API IS on, for one call: the nightly backup's
+      # POST /api/v1/admin/tsdb/snapshot, the only consistent copy of a
+      # running TSDB. The same API can delete series, so who can reach it
+      # matters: port 9090 is never published, so only containers on this
+      # stack's network can; and web proxies /prom/ only for a signed-in
+      # super admin, only GET and HEAD, and refuses /prom/api/v1/admin/
+      # outright (deploy/compose/nginx.conf) - no browser session reaches it.
+      - --web.enable-admin-api
+    volumes:
+      # secrets/metrics_token: presented when scraping the API.
+      - type: volume
+        source: settings
+        target: /etc/prometheus/secrets
+        read_only: true
+        volume:
+          subpath: prometheus
+      # The API writes here (as /targets); Prometheus re-reads it every 2s.
+      - targets:/etc/prometheus/targets:ro
+      - promdata:/prometheus
+    tmpfs:
+      - /tmp:size=16m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 5s
+    networks: [unidash]
+    restart: unless-stopped
+    <<: *hardened
+    # The biggest by far: its memory grows with the number of series, which is
+    # the fleet size times what each exporter publishes.
+    mem_limit: 4g
+    cpus: 2.0
+    # Go takes an OS thread for every goroutine blocked in a system call, so
+    # WAL replay at start and a compaction run well above the 8 seen idle -
+    # and a thread refused is not a slowdown but a crash ("failed to create
+    # new OS thread"). Hence twice what the smaller services get.
+    pids_limit: 256
+
+  alertmanager:
+    # prom/alertmanager:v0.34.1, with its configuration baked in.
+    build:
+      context: .
+      labels: *build-labels
+      dockerfile_inline: |
+        FROM prom/alertmanager:v0.34.1@sha256:e9733bafb1bdef9b00e25a21f8f99dc26a22224bf16641ad754d1649f4c3357a
+        COPY deploy/compose/alertmanager.yml /etc/alertmanager/alertmanager.yml
+    image: unidash-alertmanager:${UNIDASH_VERSION:-latest}
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.external-url=https://${UNIDASH_HOSTNAME:-unidash.crimsoni.com}/alertmanager/
+      - --web.route-prefix=/
+    volumes:
+      # secrets/webhook_token: the settings tool keeps the API's copy equal.
+      - type: volume
+        source: settings
+        target: /etc/alertmanager/secrets
+        read_only: true
+        volume:
+          subpath: alertmanager
+      - amdata:/alertmanager
+    tmpfs:
+      - /tmp:size=16m
+    depends_on: *after-settings
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9093/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+      start_interval: 5s
+    networks: [unidash]
+    restart: unless-stopped
+    <<: *hardened
+    mem_limit: 128m
+    cpus: 0.5
+    # One Go process, 8 threads idle; it only grows with notifications in flight.
+    pids_limit: 128
+
+  snmp-exporter:
+    # prom/snmp-exporter:v0.30.1, with UniDash's modules baked in
+    # (deploy/compose/snmp.yml). Prometheus' unidash_snmp job scrapes it with
+    # each network device as the target, and it walks the device over SNMP.
+    build:
+      context: .
+      labels: *build-labels
+      dockerfile_inline: |
+        FROM prom/snmp-exporter:v0.30.1@sha256:e5fd5e8b43ace6c088fe9bf0b37b7fff0e04380bee352be7ec41b853a4dd5859
+        COPY deploy/compose/snmp.yml /etc/snmp_exporter/snmp.yml
+    image: unidash-snmp-exporter:${UNIDASH_VERSION:-latest}
+    # nobody. The image leaves it root, and it needs nothing root has: 9116 is
+    # not a privileged port, and SNMP goes out from an unprivileged one.
+    user: "65534:65534"
+    command:
+      - --config.file=/etc/snmp_exporter/snmp.yml
+      # The credentials the scrape presents (auth `unidash`), from the
+      # settings volume. A second file, not a replacement: the exporter merges
+      # them, and refuses a name defined in both.
+      - --config.file=/etc/snmp_exporter/local/auths.yml
+      # Every module of one scrape walked at once: nine, the longest list a
+      # device type asks for (the unidash_snmp job in prometheus.yml). See
+      # TIMEOUTS in snmp.yml for why they must not queue.
+      - --snmp.module-concurrency=9
+    volumes:
+      # snmp/auths.yml. Read at start: after replacing it,
+      # docker compose restart snmp-exporter.
+      - type: volume
+        source: settings
+        target: /etc/snmp_exporter/local
+        read_only: true
+        volume:
+          subpath: snmp
+    depends_on: *after-settings
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9116/metrics"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+      start_interval: 5s
+    networks: [unidash]
+    restart: unless-stopped
+    <<: *hardened
+    # It writes nothing - the config is baked in, the credentials are read
+    # from the settings volume - so /tmp is only a guard, like the others'.
+    tmpfs:
+      - /tmp:size=8m
+    # Holds nothing between scrapes but its modules: 28 MB idle with every
+    # device type's loaded, where the first three alone took 3 MB, measured
+    # on this image; the rest is room for walks in flight.
+    mem_limit: 96m
+    cpus: 0.5
+    # A Go program, like Prometheus: a thread per blocked syscall, and one
+    # per device being walked at once (--snmp.module-concurrency=9 each).
+    pids_limit: 128
+
+  events:
+    # SNMP traps and syslog from the network devices (backend/app/
+    # events_receiver.py): decoded, matched to a device in the inventory,
+    # rate limited per device, and written to postgres (device_events), where
+    # the device page's Events panel reads them. A datagram from an address
+    # that is no network device's is counted and dropped, never stored.
+    # OPERATIONS.md, "Device events: traps and syslog", is how to point a switch at it.
+    image: unidash-api:${UNIDASH_VERSION:-latest}
+    working_dir: /srv/backend
+    command: ["python", "-m", "app.events_receiver"]
+    # The image's user (10001), not root: the receiver listens on 1162 and
+    # 1514 inside the container, which need no privilege, and the host's 162
+    # and 514 are mapped onto them here - so it needs no capability back,
+    # not even NET_BIND_SERVICE.
+    ports:
+      - "${UNIDASH_TRAP_PORT:-162}:1162/udp"
+      - "${UNIDASH_SYSLOG_PORT:-514}:1514/udp"
+    environment:
+      # events/events.env in the settings volume holds its database URL (the
+      # app role's) and any UNIDASH_EVENTS_* setting - nothing else of the
+      # API's secrets reaches a container that listens to the network.
+      UNIDASH_SETTINGS: /run/unidash/events/events.env
+      UNIDASH_EVENTS_TRAP_PORT: "1162"
+      UNIDASH_EVENTS_SYSLOG_PORT: "1514"
+      UNIDASH_EVENTS_METRICS_PORT: "9465"
+    volumes:
+      - type: volume
+        source: settings
+        target: /run/unidash/events
+        read_only: true
+        volume:
+          subpath: events
+    # It writes nothing to disk - events go to postgres, the config is its
+    # environment - so /tmp is only a guard, like snmp-exporter's.
+    tmpfs:
+      - /tmp:size=8m
+    # The image's healthcheck asks the API on :8000, which does not run here.
+    # This one asks the receiver whether its socket loop is still turning.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9465/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+      start_interval: 5s
+    # After the API is healthy, because the API is what creates and migrates
+    # the schema at start-up (db.ensure_schema): two processes migrating one
+    # database at once is a race nobody needs.
+    depends_on:
+      <<: *after-settings
+      api:
+        condition: service_healthy
+    networks: [unidash]
+    restart: unless-stopped
+    <<: *hardened
+    # One Python process: a decoded datagram is a few kilobytes, the write
+    # queue is capped (UNIDASH_EVENTS_QUEUE, 10,000 events), and the address
+    # map is one entry per device address.
+    mem_limit: 128m
+    cpus: 0.5
+    # The socket loop, four timers (inventory, prune, writer, /metrics) and a
+    # thread per /metrics request in flight: about six.
+    pids_limit: 64
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/compose/Dockerfile.web
+      args: *build-args
+    image: unidash-web:${UNIDASH_VERSION:-latest}
+    ports:
+      - "${UNIDASH_HTTP_PORT:-80}:80"
+      - "${UNIDASH_HTTPS_PORT:-443}:443"
+    # UNIDASH_HOSTNAME, UNIDASH_ALSO_SERVE and UNIDASH_ALLOWED_NETS come from
+    # web/web.env in the settings volume (exported by 39-unidash-settings.envsh).
+    volumes:
+      - type: volume
+        source: settings
+        target: /etc/unidash
+        read_only: true
+        volume:
+          subpath: web
+      # The certificate and key. Read once at start by web-tls.sh; restart the
+      # web service after replacing them.
+      - type: volume
+        source: settings
+        target: /etc/nginx/certs
+        read_only: true
+        volume:
+          subpath: web/tls
+    # /run: nginx.pid, and /run/unidash, where the start-up scripts write the
+    # served certificate and key (so the key's copy is in memory only), the
+    # allowlist, the host and status maps and the HSTS include.
+    # /var/cache/nginx: nginx's spool for request bodies and proxied answers
+    # too big for its buffers - capped at 16 MB per answer in nginx.conf
+    # (proxy_max_temp_file_size), so this size is a ceiling it never needs.
+    tmpfs:
+      - /run:size=4m,mode=0755
+      - /var/cache/nginx:size=32m
+      - /tmp:size=8m
+    # Healthy, not merely started: until the API answers, nginx would only
+    # hand out 502s.
+    depends_on:
+      <<: *after-settings
+      api:
+        condition: service_healthy
+    networks:
+      unidash:
+        # Fixed, because the API's --forwarded-allow-ips names it. A dynamic
+        # address here would silently stop the login throttle keying on the
+        # real client after the next recreate.
+        ipv4_address: 172.28.0.10
+    restart: unless-stopped
+    <<: *hardened
+    # The nginx image starts as root to bind 80/443, read the mounted key,
+    # prepare its cache directories and drop to the nginx user for workers.
+    cap_add: [CHOWN, DAC_READ_SEARCH, NET_BIND_SERVICE, SETGID, SETUID]
+    mem_limit: 128m
+    cpus: 0.5
+    # nginx starts one worker per CPU the HOST has (worker_processes auto),
+    # not per CPU it is allowed: 8 on this laptop, 9 processes in all. 128
+    # holds a host of up to about 120 cores.
+    pids_limit: 128
+
+  scheduler:
+    image: unidash-api:${UNIDASH_VERSION:-latest}
+    command: ["python", "deploy/scheduler.py"]
+    # When: UNIDASH_BACKUP_TIME, UNIDASH_DRILL_TIME, UNIDASH_DRILL_DAY,
+    # UNIDASH_REHEARSAL_TIME, UNIDASH_REHEARSAL_DAY in ops/ops.env. Unset:
+    # backup 02:30 daily, drill 04:00 on Sundays, rehearsal 05:00 on the first
+    # Sunday of the month.
+    environment: *backup-env
+    volumes: *backup-volumes
+    tmpfs: *ops-tmp
+    # The image's healthcheck asks the API on :8000, which does not run here.
+    # This one asks whether the loop is still ticking: it rewrites the status
+    # file every minute.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(0 if time.time() - os.path.getmtime('/ops/status.json') < 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 5s
+    depends_on:
+      <<: *after-settings
+      postgres:
+        condition: service_healthy
+    networks: [unidash]
+    restart: unless-stopped
+    <<: *hardened
+    # pg_dump and pg_restore run inside this container.
+    mem_limit: 256m
+    cpus: 0.5
+    # The loop is one process; a job adds a child script and pg_dump or
+    # pg_restore, and the rehearsal an API in a child process with its
+    # thread pool (see api) - well under this at its busiest.
+    pids_limit: 256
+
+  # The admin panel's hands on the stack (deploy/control.py): restarts one of
+  # the eight services above, deletes old UniDash images, clears stale build
+  # cache - when a Super Admin asks, and nothing else. The ONLY service with
+  # the Docker socket, which is root on the host to whoever holds it; so it
+  # listens on nothing (it reads its requests from Postgres, as the scheduler
+  # does), and what it may do is fixed in its code: this project's containers
+  # by their compose labels, restart and image delete only, never forced.
+  control:
+    image: unidash-api:${UNIDASH_VERSION:-latest}
+    command: ["python", "deploy/control.py"]
+    environment:
+      UNIDASH_SETTINGS: /run/unidash/ops/ops.env
+    volumes:
+      - *ops-settings
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Root: the socket is root's on every host (root:docker 0660 on Linux,
+    # whatever the docker group's number there; root:root on Docker Desktop),
+    # so no gid has to be configured per host. The socket is the privilege,
+    # not the user. Every capability is dropped but DAC_READ_SEARCH, to read
+    # ops.env - 0600 and the API user's - the one file mounted here.
+    user: "0:0"
+    cap_add: [DAC_READ_SEARCH]
+    tmpfs:
+      - /tmp:size=1m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/control-beat') < 60 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 5s
+    depends_on:
+      <<: *after-settings
+      postgres:
+        condition: service_healthy
+    networks: [unidash]
+    restart: unless-stopped
+    <<: *hardened
+    mem_limit: 64m
+    cpus: 0.25
+    # One Python process, which starts no others.
+    pids_limit: 32
+
+  # --- operations, on demand -------------------------------------------------
+  backup:
+    <<: *ops-job
+    environment: *backup-env
+    # Through the scheduler, so a backup taken by hand is recorded in the
+    # status file exactly like a scheduled one.
+    command: ["python", "deploy/scheduler.py", "--run-now", "backup"]
+    volumes: *backup-volumes
+
+  drill:
+    <<: *ops-job
+    command: ["python", "deploy/scheduler.py", "--run-now", "drill"]
+    volumes:
+      - backups:/backups
+      - opsstatus:/ops
+      - *ops-settings
+
+  # The whole-stack rehearsal (deploy/restore-rehearsal.py): the newest run's
+  # settings, inventory and database restored beside the live ones, and an
+  # API started on them in a child process. Touches nothing live.
+  rehearsal:
+    <<: *ops-job
+    command: ["python", "deploy/scheduler.py", "--run-now", "rehearsal"]
+    volumes:
+      - backups:/backups
+      - opsstatus:/ops
+      - *ops-settings
+
+  # Overwrites the live database and inventory from a backup. Plans only,
+  # unless given --confirm; refuses while the API is up. OPERATIONS.md,
+  # "Restoring", is the procedure.
+  restore:
+    <<: *ops-job
+    # Through the launcher, for the database URL in ops/ops.env; arguments
+    # given to `docker compose run restore ...` replace --list.
+    entrypoint: ["python", "/srv/deploy/compose/with_settings.py", "python", "deploy/restore.py"]
+    command: ["--list"]
+    volumes:
+      - data:/data
+      # Writable: restore.py snapshots what it replaces into pre-restore-*.
+      - backups:/backups
+      - *ops-settings
+      # Writable, for --with-settings only (a lost settings volume); every
+      # other restore leaves it alone.
+      - settings:/settings
+
+  # Puts a run's Prometheus history and Alertmanager silences back
+  # (restore.py --prometheus / --alertmanager), with both services STOPPED.
+  # A service of its own because it must run as Prometheus's and
+  # Alertmanager's user, nobody (65534): the files it writes are theirs to
+  # compact and rewrite, and written as 10001 they would not be. Needs nothing
+  # from the settings volume (hence no launcher) and no database.
+  restore-history:
+    <<: *hardened
+    image: unidash-api:${UNIDASH_VERSION:-latest}
+    profiles: [ops]
+    user: "65534:65534"
+    entrypoint: ["python", "deploy/restore.py"]
+    command: ["--list"]
+    environment:
+      <<: *api-env
+      UNIDASH_PROM_DATA_DIR: /prometheus
+      UNIDASH_ALERTMANAGER_DATA_DIR: /alertmanager
+    volumes:
+      - backups:/backups:ro
+      # Writable: what is there now is moved aside inside each volume
+      # (pre-restore-<time>/), then the run's copy put in its place.
+      - promdata:/prometheus
+      - amdata:/alertmanager
+    tmpfs:
+      - /tmp:size=8m
+    healthcheck:
+      disable: true
+    # On the network only to ask whether Prometheus and Alertmanager are
+    # still answering, which refuses the restore.
+    networks: [unidash]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 32
+
+networks:
+  unidash:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  # No service uses it, but compose creates it for any one-off container that
+  # names no network. Left to Docker it takes the next free 172.x/16, and on
+  # this host that was 172.19.0.0/16 - which swallows WSL's 172.19.240.0/20, so
+  # Prometheus could no longer reach the WSL machine even with the network
+  # empty. Pinned beside the stack's own range instead.
+  default:
+    ipam:
+      config:
+        - subnet: 172.28.1.0/24
+
+volumes:
+  # Every setting and secret: see deploy/compose/settings.py.
+  settings:
+  pgdata:
+  promdata:
+  amdata:
+  data:
+  targets:
+  backups:
+  opsstatus:

@@ -1,0 +1,2266 @@
+# Unit tests for the stack's self-monitoring rules in alert.rules.yml:
+#
+#   promtool test rules prometheus/alert.rules.test.yml
+#
+# `promtool check rules` proves a rule parses; only this proves it fires when
+# it should and stays quiet when it should. The rules here are the ones whose
+# logic is easy to get wrong - an absent() arm, a window that must close, a
+# gate that keeps a checkout without a scheduler quiet. CI runs it in the
+# monitoring:config job.
+
+rule_files:
+  - alert.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # The stack was down for two hours and came back at t=0: one alert naming
+  # the window, which closes 30 minutes later.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_downtime_last_info{job="unidash_api",start="2026-09-24 01:00 IST",end="2026-09-24 03:00 IST"}'
+        values: '1x60'
+      - series: 'unidash_downtime_last_end_timestamp_seconds{job="unidash_api"}'
+        values: '0x60'
+      - series: 'unidash_downtime_last_duration_seconds{job="unidash_api"}'
+        values: '7200x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: UniDashWasDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_api
+              start: '2026-09-24 01:00 IST'
+              end: '2026-09-24 03:00 IST'
+            exp_annotations:
+              summary: 'UniDash was not running from 2026-09-24 01:00 IST to 2026-09-24 03:00 IST'
+              description: 'UniDash was not running from 2026-09-24 01:00 IST to 2026-09-24 03:00 IST (2h 0m 0s). Alerts that would have fired in that window were not sent; check the dashboard for anything still firing. `docker compose exec scheduler python deploy/scheduler.py --show` lists recent downtimes.'
+      - eval_time: 31m
+        alertname: UniDashWasDown
+        exp_alerts: []
+
+  # A scheduler is configured but its status file is gone: no backup series
+  # at all. BackupStale must still fire.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_status_configured{job="unidash_api"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BackupStale
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BackupStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              task: backup
+            exp_annotations:
+              summary: 'No successful backup in over 26 hours'
+              description: 'The last verified backup is older than 26 hours, or the scheduler''s status file (/ops/status.json) is missing. Check `docker compose ps scheduler`, `docker compose exec scheduler python deploy/scheduler.py --show` and `docker compose logs scheduler`.'
+
+  # No scheduler configured (a development checkout): nothing fires. And a
+  # fresh backup does not fire either.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash_api"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: BackupStale
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_status_configured{job="unidash_api"}'
+        values: '1x60'
+      - series: 'unidash_backup_last_success_timestamp_seconds{job="unidash_api",task="backup"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: BackupStale
+        exp_alerts: []
+
+  # Last night's dump is a third of the one before: BackupShrank, naming both.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_last_database_bytes{job="unidash_api",task="backup"}'
+        values: '1048576x10'
+      - series: 'unidash_backup_previous_database_bytes{job="unidash_api",task="backup"}'
+        values: '3145728x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BackupShrank
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_api
+              task: backup
+            exp_annotations:
+              title: 'Backup shrank'
+              summary: 'The last backup''s database dump is 1MiB, under half the one before'
+              description: 'The newest good backup''s database dump is 1MiB; the one before it was 3MiB. Either that much was deleted, or the dump is missing data. Check the audit log for mass deletions (`/api/audit`), and run `docker compose run --rm drill`, which compares the restored row counts with the live database.'
+              value: '1MiB'
+              threshold: '1.5MiB'
+
+  # Two-thirds of the one before is a quiet night, not a shrink; and the first
+  # measured backup has no previous size to shrink from.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_last_database_bytes{job="unidash_api",task="backup"}'
+        values: '2097152x10'
+      - series: 'unidash_backup_previous_database_bytes{job="unidash_api",task="backup"}'
+        values: '3145728x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BackupShrank
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_last_database_bytes{job="unidash_api",task="backup"}'
+        values: '1048576x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BackupShrank
+        exp_alerts: []
+
+  # ---- The restore rehearsal --------------------------------------------------
+  # The last good rehearsal was 41 days before t=0 (promtool's clock starts at
+  # the epoch, so "long ago" is a negative time): stale, after its hour. One
+  # that passed at t=0 is not.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_last_success_timestamp_seconds{job="unidash_api",task="rehearsal"}'
+        values: '-3542400x90'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RestoreRehearsalStale
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: RestoreRehearsalStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_api
+              task: rehearsal
+            exp_annotations:
+              summary: 'No successful restore rehearsal in over 40 days'
+              description: 'Nothing has proved in over a month that UniDash itself comes back from its backups - settings, inventory and database together, with the API started on them. Run `docker compose run --rm rehearsal` and read what it says.'
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_last_success_timestamp_seconds{job="unidash_api",task="rehearsal"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 75m
+        alertname: RestoreRehearsalStale
+        exp_alerts: []
+
+  # A failed rehearsal is RestoreRehearsalFailed, with its own advice - and not
+  # BackupFailed as well. A failed drill is still BackupFailed.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_last_exit_code{job="unidash_api",task="rehearsal"}'
+        values: '1x10'
+      - series: 'unidash_backup_last_exit_code{job="unidash_api",task="drill"}'
+        values: '2x10'
+      - series: 'unidash_backup_last_exit_code{job="unidash_api",task="backup"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RestoreRehearsalFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: unidash_api
+              task: rehearsal
+            exp_annotations:
+              summary: 'The last restore rehearsal failed (exit 1)'
+              description: 'The monthly rehearsal could not bring UniDash back from the newest backup (exit 1; 2 means it could not run at all). Its reason is in the stack popover''s Backups block and in `docker compose exec scheduler python deploy/scheduler.py --show` (last_reason); run `docker compose run --rm rehearsal` to see every step.'
+      - eval_time: 1m
+        alertname: BackupFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: unidash_api
+              task: drill
+            exp_annotations:
+              summary: 'The last drill failed (exit 2)'
+              description: 'The most recent scheduled drill exited 2. The reason is in `docker compose logs scheduler`; exit 3 on a backup means the network-share copy failed.'
+
+  # ---- The backup's history ---------------------------------------------------
+  # Last night's backup has its silences but not its TSDB: one alert, naming it.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_last_tsdb_ok{job="unidash_api",task="backup"}'
+        values: '0x10'
+      - series: 'unidash_backup_last_alertmanager_ok{job="unidash_api",task="backup"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BackupHistoryMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_api
+              task: backup
+              part: 'Prometheus history'
+            exp_annotations:
+              summary: 'The last backup has no Prometheus history'
+              description: 'The newest good backup was taken without part of its history; the database, inventory and settings in it are fine. `docker compose exec scheduler python deploy/scheduler.py --show` has the reason (last_tsdb_error / last_alertmanager_error); `docker compose run --rm backup` takes another once it is fixed.'
+  # Both parts there: quiet. And no series at all (a checkout): quiet.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_last_tsdb_ok{job="unidash_api",task="backup"}'
+        values: '1x10'
+      - series: 'unidash_backup_last_alertmanager_ok{job="unidash_api",task="backup"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BackupHistoryMissing
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash_api"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BackupHistoryMissing
+        exp_alerts: []
+
+  # ---- Restarts -------------------------------------------------------------
+  # The API came back three times in half an hour: a crash loop.
+  - interval: 1m
+    input_series:
+      - series: 'process_start_time_seconds{job="unidash_api",instance="api:8000"}'
+        values: '100x9 700x9 1300x9 1900x9'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: UniDashServiceRestarting
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: UniDashServiceRestarting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+            exp_annotations:
+              title: 'Service restarting'
+              summary: 'api restarted 3 times in the last hour'
+              description: 'The api service has restarted 3 times in the last hour. A deploy restarts each service once; more than that is usually a crash loop - a bad setting, its memory limit (OPERATIONS.md, "Disk, CPU, memory", says how to tell) or something it cannot reach. `docker compose ps api` and `docker compose logs --since 1h api` show why.'
+              value: '3 restarts'
+              threshold: '2 an hour'
+
+  # Two deploys in the hour are two restarts, and a start time that drifts
+  # back a second (the VM's boot time moving under Docker Desktop) is none.
+  - interval: 1m
+    input_series:
+      - series: 'process_start_time_seconds{job="prometheus",instance="127.0.0.1:9090"}'
+        values: '1000x9 999x9 998x9 2000x9 1999x9 3000x9 2999x9'
+      - series: 'process_start_time_seconds{job="unidash_web",instance="web:8081"}'
+        values: '1000x9 999x9 998x9 997x9 996x9 995x9 994x9'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: UniDashServiceRestarting
+        exp_alerts: []
+
+  # The scheduler is not scraped; its start time comes through the API.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_backup_scheduler_started_timestamp_seconds{job="unidash_api",instance="api:8000"}'
+        values: '10x4 400x4 700x4 1000x4'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: UniDashServiceRestarting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: scheduler
+            exp_annotations:
+              title: 'Service restarting'
+              summary: 'scheduler restarted 3 times in the last hour'
+              description: 'The scheduler service has restarted 3 times in the last hour. A deploy restarts each service once; more than that is usually a crash loop - a bad setting, its memory limit (OPERATIONS.md, "Disk, CPU, memory", says how to tell) or something it cannot reach. `docker compose ps scheduler` and `docker compose logs --since 1h scheduler` show why.'
+              value: '3 restarts'
+              threshold: '2 an hour'
+
+  # ---- The API's errors and latency -----------------------------------------
+  # One request in eleven fails, at a rate a dashboard makes: UniDashAPIErrors.
+  # The Cliq relay's 502s, far more of them, are not counted.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_api_requests_total{job="unidash_api",method="GET",route="/api/servers",status="200"}'
+        values: '0+60x30'
+      - series: 'unidash_api_requests_total{job="unidash_api",method="GET",route="/api/servers",status="500"}'
+        values: '0+6x30'
+      - series: 'unidash_api_requests_total{job="unidash_api",method="POST",route="/api/notify/cliq",status="502"}'
+        values: '0+600x30'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: UniDashAPIErrors
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: UniDashAPIErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              title: 'API errors'
+              summary: 'The UniDash API is failing 9.091% of requests'
+              description: 'More than 5% of the API''s requests over the last 10 minutes ended in a 5xx. `docker compose logs --since 15m api | grep -E "ERROR|WARNING"` has the reasons; /api/performance (admin) lists the recent requests by route with their errors.'
+              value: '9.091%'
+              threshold: '5%'
+
+  # An idle API - the healthcheck and the scrape - with an error a minute is a
+  # third failing, but at a rate that is not a rate of anything.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_api_requests_total{job="unidash_api",method="GET",route="/api/health",status="200"}'
+        values: '0+2x30'
+      - series: 'unidash_api_requests_total{job="unidash_api",method="GET",route="/api/health",status="503"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: UniDashAPIErrors
+        exp_alerts: []
+
+  # Half the requests take between one and three seconds: p95 is 2.8s.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_api_request_duration_seconds_bucket{job="unidash_api",method="GET",route="/api/servers",le="1"}'
+        values: '0+30x40'
+      - series: 'unidash_api_request_duration_seconds_bucket{job="unidash_api",method="GET",route="/api/servers",le="3"}'
+        values: '0+60x40'
+      - series: 'unidash_api_request_duration_seconds_bucket{job="unidash_api",method="GET",route="/api/servers",le="+Inf"}'
+        values: '0+60x40'
+      - series: 'unidash_api_request_duration_seconds_count{job="unidash_api",method="GET",route="/api/servers"}'
+        values: '0+60x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: UniDashAPISlow
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: UniDashAPISlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              title: 'API slow'
+              summary: 'The UniDash API''s p95 response time is 2.8s'
+              description: 'The 95th percentile of API response times over the last 10 minutes has been above 1 second for 15 minutes (sign-in, the account routes, the Cliq relay and the network scan are left out: they are slow on purpose). /api/performance (admin) names the slowest routes and requests; each request id leads to its lines in `docker compose logs api`.'
+              value: '2.8s'
+              threshold: '1s'
+
+  # Sign-in is slow on purpose (argon2); fast everything else keeps it quiet.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_api_request_duration_seconds_bucket{job="unidash_api",method="POST",route="/api/auth/login",le="1"}'
+        values: '0x40'
+      - series: 'unidash_api_request_duration_seconds_bucket{job="unidash_api",method="POST",route="/api/auth/login",le="+Inf"}'
+        values: '0+60x40'
+      - series: 'unidash_api_request_duration_seconds_count{job="unidash_api",method="POST",route="/api/auth/login"}'
+        values: '0+60x40'
+      - series: 'unidash_api_request_duration_seconds_bucket{job="unidash_api",method="GET",route="/api/servers",le="1"}'
+        values: '0+60x40'
+      - series: 'unidash_api_request_duration_seconds_bucket{job="unidash_api",method="GET",route="/api/servers",le="+Inf"}'
+        values: '0+60x40'
+      - series: 'unidash_api_request_duration_seconds_count{job="unidash_api",method="GET",route="/api/servers"}'
+        values: '0+60x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: UniDashAPISlow
+        exp_alerts: []
+
+  # ---- Errors from browsers ---------------------------------------------------
+  # A panel failing to draw once a minute: past twenty in the hour it fires,
+  # and the other kinds sitting at zero change nothing.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_client_errors_total{job="unidash_api",kind="render"}'
+        values: '0+1x90'
+      - series: 'unidash_client_errors_total{job="unidash_api",kind="rejection"}'
+        values: '0x90'
+      - series: 'unidash_client_errors_total{job="unidash_api",kind="unhandled"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: UniDashClientErrors
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: UniDashClientErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              title: 'Browser errors'
+              summary: 'The dashboard reported 60 errors from browsers in the last hour'
+              description: 'Browsers showing the dashboard reported 60 errors in the last hour: panels that failed to draw, or exceptions nothing caught. The stack popover''s "Browser errors" row lists the last 50 with their pages and messages; `docker compose logs --since 1h api | grep "browser error"` has every one.'
+              value: '60'
+              threshold: '20 an hour'
+
+  # One every four minutes is fifteen an hour: somebody's extension, not the page.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_client_errors_total{job="unidash_api",kind="unhandled"}'
+        values: '0+0.25x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: UniDashClientErrors
+        exp_alerts: []
+
+  # ---- Prometheus and Alertmanager themselves -------------------------------
+  # Both reloads failed; a compaction failed an hour ago.
+  - interval: 1m
+    input_series:
+      - series: 'prometheus_config_last_reload_successful{job="prometheus",instance="127.0.0.1:9090"}'
+        values: '1 0x20'
+      - series: 'alertmanager_config_last_reload_successful{job="alertmanager",instance="alertmanager:9093"}'
+        values: '1 0x20'
+      - series: 'prometheus_tsdb_compactions_failed_total{job="prometheus",instance="127.0.0.1:9090"}'
+        values: '0x5 1x15'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PrometheusConfigReloadFailed
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: PrometheusConfigReloadFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: prometheus
+              instance: '127.0.0.1:9090'
+            exp_annotations:
+              title: 'Prometheus config not loaded'
+              summary: 'Prometheus failed to load its configuration and is running the previous one'
+              description: 'The last configuration reload failed, so Prometheus is still running the configuration it had before. `docker compose logs prometheus` says what it could not parse; `promtool check config` on the file reproduces it.'
+      - eval_time: 15m
+        alertname: AlertmanagerConfigReloadFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: alertmanager
+              instance: 'alertmanager:9093'
+            exp_annotations:
+              title: 'Alertmanager config not loaded'
+              summary: 'Alertmanager failed to load its configuration and is running the previous one'
+              description: 'The last configuration reload failed, so Alertmanager is still routing with the configuration it had before. `docker compose logs alertmanager` says why; `amtool check-config` on the file reproduces it.'
+      - eval_time: 15m
+        alertname: PrometheusTSDBCompactionsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: prometheus
+              instance: '127.0.0.1:9090'
+            exp_annotations:
+              title: 'Prometheus compactions failing'
+              summary: 'Prometheus compactions are failing (1 in the last 3 hours)'
+              description: 'Prometheus could not compact its database; it grows past what retention (PROM_RETENTION) allows until this is fixed. `docker compose logs prometheus | grep -i compact` has the error - most often the disk is full (`UniDashHostDiskFull`) or a block is damaged.'
+              value: '1'
+              threshold: '0'
+
+  # Sends to Alertmanager failing: the critical one, and not the "dropped"
+  # warning as well, though failed sends are dropped too.
+  - interval: 1m
+    input_series:
+      - series: 'prometheus_notifications_errors_total{job="prometheus",alertmanager="http://alertmanager:9093/api/v2/alerts"}'
+        values: '0+3x30'
+      - series: 'prometheus_notifications_dropped_total{job="prometheus",alertmanager="http://alertmanager:9093/api/v2/alerts"}'
+        values: '0+3x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: PrometheusAlertmanagerUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              alertmanager: 'http://alertmanager:9093/api/v2/alerts'
+            exp_annotations:
+              title: 'Prometheus cannot reach Alertmanager'
+              summary: 'Prometheus cannot hand alerts to Alertmanager'
+              description: 'Sending alerts to http://alertmanager:9093/api/v2/alerts has been failing for 10 minutes, so no alert is being delivered. Check `docker compose ps alertmanager` and `docker compose logs prometheus | grep -i notif`.'
+      - eval_time: 20m
+        alertname: PrometheusNotificationsDropped
+        exp_alerts: []
+
+  # Dropped with no send error behind it: the queue overflowed.
+  - interval: 1m
+    input_series:
+      - series: 'prometheus_notifications_errors_total{job="prometheus",alertmanager="http://alertmanager:9093/api/v2/alerts"}'
+        values: '0x20'
+      - series: 'prometheus_notifications_dropped_total{job="prometheus",alertmanager="http://alertmanager:9093/api/v2/alerts"}'
+        values: '0x5 40x15'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: PrometheusNotificationsDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              alertmanager: 'http://alertmanager:9093/api/v2/alerts'
+            exp_annotations:
+              title: 'Alerts dropped'
+              summary: 'Prometheus dropped 40 alerts in the last 10 minutes'
+              description: 'Prometheus threw away alerts meant for http://alertmanager:9093/api/v2/alerts without a send error: its notification queue overflowed. Some alerts in that window were never delivered; the Active alerts panel shows what is firing now.'
+              value: '40'
+              threshold: '0'
+      - eval_time: 8m
+        alertname: PrometheusAlertmanagerUnreachable
+        exp_alerts: []
+
+  # A machine whose exporter takes nine seconds, every time, against a
+  # ten-second timeout; and one that took a minute once, while the host slept.
+  - interval: 1m
+    input_series:
+      - series: 'scrape_duration_seconds{job="unidash",instance="10.0.0.5:9182",server_id="s1",server_name="mihir",server_state="active"}'
+        values: '9x30'
+      - series: 'up{job="unidash",instance="10.0.0.5:9182",server_id="s1",server_name="mihir",server_state="active"}'
+        values: '1x30'
+      - series: 'scrape_duration_seconds{job="unidash_api",instance="api:8000",server_name="unidash-api"}'
+        values: '0.02x10 58 0.02x19'
+      - series: 'up{job="unidash_api",instance="api:8000",server_name="unidash-api"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: PrometheusScrapeNearTimeout
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash
+              instance: '10.0.0.5:9182'
+              server_id: s1
+              server_name: mihir
+              server_state: active
+            exp_annotations:
+              title: 'Scrape near its timeout'
+              summary: 'mihir (10.0.0.5:9182) takes 9.0s to scrape'
+              description: 'Every scrape of 10.0.0.5:9182 (unidash) for 15 minutes has taken over 8 seconds, against a 10-second timeout; a little slower and its metrics stop. For a fleet machine the exporter is doing too much (on Windows, usually the process and service collectors) or the machine is starved of CPU.'
+              value: '9.0s'
+              threshold: '8s'
+
+  # ---- The certificate -------------------------------------------------------
+  # Twenty days left: the warning, and not the critical one.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_tls_certificate_expiry_timestamp_seconds{job="unidash_web",instance="web:8081",source="mounted"}'
+        values: '1728000x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: UniDashCertificateExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_web
+              instance: 'web:8081'
+              source: mounted
+            exp_annotations:
+              title: 'Certificate expiring'
+              summary: 'The UniDash certificate expires in 20 days'
+              description: 'The certificate the web front serves expires 1970-01-21 00:00:00 +0000 UTC. Renew it (deploy/CERTIFICATE.md), `docker compose run --rm -T settings put web/tls/unidash.crt < fullchain.pem` (and the .key), then `docker compose restart web`.'
+              value: '20 days'
+              threshold: '30 days'
+      - eval_time: 1m
+        alertname: UniDashCertificateExpiringSoon
+        exp_alerts: []
+
+  # Three days left: critical, and the warning steps aside.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_tls_certificate_expiry_timestamp_seconds{job="unidash_web",instance="web:8081",source="mounted"}'
+        values: '259200x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: UniDashCertificateExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: unidash_web
+              instance: 'web:8081'
+              source: mounted
+            exp_annotations:
+              title: 'Certificate about to expire'
+              summary: 'The UniDash certificate expires in 3.0 days'
+              description: 'The certificate the web front serves expires 1970-01-04 00:00:00 +0000 UTC; once it has, every browser refuses the site. Renew it (deploy/CERTIFICATE.md), `docker compose run --rm -T settings put web/tls/unidash.crt < fullchain.pem` (and the .key), then `docker compose restart web`.'
+              value: '3.0 days'
+              threshold: '7 days'
+      - eval_time: 1m
+        alertname: UniDashCertificateExpiring
+        exp_alerts: []
+
+  # Expired two days ago; and the self-signed fallback, which never fires.
+  - interval: 1h
+    input_series:
+      - series: 'unidash_tls_certificate_expiry_timestamp_seconds{job="unidash_web",instance="web:8081",source="mounted"}'
+        values: '0x60'
+      - series: 'unidash_tls_certificate_expiry_timestamp_seconds{job="unidash_web",instance="web:8082",source="generated"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 50h
+        alertname: UniDashCertificateExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: unidash_web
+              instance: 'web:8081'
+              source: mounted
+            exp_annotations:
+              title: 'Certificate about to expire'
+              summary: 'The UniDash certificate has expired'
+              description: 'The certificate the web front serves expires 1970-01-01 00:00:00 +0000 UTC; once it has, every browser refuses the site. Renew it (deploy/CERTIFICATE.md), `docker compose run --rm -T settings put web/tls/unidash.crt < fullchain.pem` (and the .key), then `docker compose restart web`.'
+              value: '-2.1 days'
+              threshold: '7 days'
+
+  # ---- What the database is doing -------------------------------------------
+  # A transaction open for twenty minutes and counting; two deadlocks; and
+  # 85 of 100 connections in use.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_database_oldest_transaction_seconds{job="unidash_api"}'
+        values: '0+60x30'
+      - series: 'unidash_database_deadlocks_total{job="unidash_api"}'
+        values: '5x10 7x20'
+      - series: 'unidash_database_connections{job="unidash_api"}'
+        values: '85x30'
+      - series: 'unidash_database_max_connections{job="unidash_api"}'
+        values: '100x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: UniDashDatabaseLongTransaction
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: UniDashDatabaseLongTransaction
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_api
+            exp_annotations:
+              title: 'Long transaction'
+              summary: 'A transaction on the UniDash database has been open for 20m 0s'
+              description: 'The oldest open transaction on the UniDash database is 20m 0s old. It holds back vacuum and may hold locks that writes wait behind. In a psql prompt (OPERATIONS.md, "The database"), `SELECT pid, usename, state, now() - xact_start AS age, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start;` names it and `SELECT pg_terminate_backend(<pid>);` ends it.'
+              value: '20m 0s'
+              threshold: '10m'
+      - eval_time: 20m
+        alertname: UniDashDatabaseDeadlocks
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_api
+            exp_annotations:
+              title: 'Database deadlocks'
+              summary: 'The UniDash database had 2 deadlocks in the last hour'
+              description: 'Postgres cancelled a transaction to break a deadlock 2 times in the last hour; each was a write that failed. `docker compose logs postgres | grep -A5 deadlock` shows the two statements.'
+              value: '2'
+              threshold: '0'
+      - eval_time: 20m
+        alertname: UniDashDatabaseConnectionsHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_api
+            exp_annotations:
+              title: 'Database connections high'
+              summary: 'The UniDash database is using 85% of its connections'
+              description: 'Over 80% of max_connections have been in use for 10 minutes. Something is opening connections and not closing them; `pg_stat_activity` (see UniDashDatabaseLongTransaction) shows who holds them.'
+              value: '85%'
+              threshold: '80%'
+
+  # The database: down for five minutes fires; no database configured never does.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_database_configured{job="unidash_api"}'
+        values: '1x20'
+      - series: 'unidash_database_up{job="unidash_api"}'
+        values: '1 1 0x18'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: UniDashDatabaseDown
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: UniDashDatabaseDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: unidash_api
+            exp_annotations:
+              summary: 'The UniDash API cannot reach its database'
+              description: 'The API has been unable to query PostgreSQL for 5 minutes and is running degraded (read-only). Check `docker compose ps postgres` and `docker compose logs postgres`; /api/health shows the error.'
+  - interval: 1m
+    input_series:
+      - series: 'unidash_database_configured{job="unidash_api"}'
+        values: '0x20'
+      - series: 'unidash_database_up{job="unidash_api"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: UniDashDatabaseDown
+        exp_alerts: []
+
+  # The web front's status port stops answering.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash_web",instance="web:8081"}'
+        values: '1 0x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: PrometheusTargetMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: unidash_web
+              instance: 'web:8081'
+            exp_annotations:
+              summary: 'unidash_web is not answering Prometheus'
+              description: 'Prometheus has failed to scrape unidash_web at web:8081 for 5 minutes. For unidash_api, a 403 means the metrics token (prometheus/metrics_token in the settings volume) does not match the API''s.'
+
+  # ---- The host rules say the reading, not the line --------------------------
+  # "memory above 80%" at 97% told the reader the threshold and hid the fact.
+  # The summary carries the value; the limit rides separately, for the
+  # dashboard's meta line and the Cliq card's Limit column.
+  - interval: 1m
+    input_series:
+      - series: 'windows_memory_available_bytes{server_id="s1",server_name="mihir",os="windows"}'
+        values: '3x20'
+      - series: 'windows_memory_physical_total_bytes{server_id="s1",server_name="mihir",os="windows"}'
+        values: '100x20'
+      - series: 'unidash_active{server_id="s1"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighMemoryWindows
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s1
+              server_name: mihir
+              os: windows
+            exp_annotations:
+              title: 'High memory'
+              summary: 'mihir memory at 97%'
+              description: 'Above the 80% limit for 5 minutes.'
+              value: '97%'
+              threshold: '80%'
+
+  # The disk forecast is a number of days. 790 MB left, losing 30 MB an hour
+  # (500 kB a minute): about 1.1 days. The rule waits an hour before firing.
+  - interval: 1m
+    input_series:
+      - series: 'windows_logical_disk_free_bytes{server_id="s1",server_name="mihir",volume="C:"}'
+        values: '1000000000-500000x420'
+      - series: 'unidash_active{server_id="s1"}'
+        values: '1x420'
+    alert_rule_test:
+      - eval_time: 420m
+        alertname: DiskFillingUpWindows
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s1
+              server_name: mihir
+              volume: 'C:'
+            exp_annotations:
+              title: 'Disk filling up'
+              summary: 'mihir disk C: full in ~1.1 days'
+              description: 'At the rate it has been filling for the last 6 hours.'
+              value: '~1.1 days'
+              threshold: '4 days'
+
+  # A disk that is not filling never forecasts: flat free space divides by a
+  # zero rate and drops out, rather than reading as "full in 0 days".
+  - interval: 1m
+    input_series:
+      - series: 'windows_logical_disk_free_bytes{server_id="s1",server_name="mihir",volume="C:"}'
+        values: '1000000000x420'
+      - series: 'unidash_active{server_id="s1"}'
+        values: '1x420'
+    alert_rule_test:
+      - eval_time: 420m
+        alertname: DiskFillingUpWindows
+        exp_alerts: []
+
+  # ---- The fleet's recorded figures -----------------------------------------
+  # One series per server per figure, the same name for both dialects, and
+  # the number the fleet card used to work out for itself: a Linux host idle
+  # a quarter of the time is at 75% CPU, a Windows host idle half of it at
+  # 50%. The Linux host is scraped at two addresses and is still one series.
+  # Disk is the whole machine: 150 of 200 bytes used on Linux (the tmpfs is
+  # not a disk), 100 of 200 on Windows (the recovery volume is not either).
+  - interval: 1m
+    input_series:
+      - series: 'node_cpu_seconds_total{mode="idle",cpu="0",server_id="l1",server_name="lin",os="linux",instance="10.0.0.1:9100"}'
+        values: '0+15x20'
+      - series: 'node_cpu_seconds_total{mode="idle",cpu="0",server_id="l1",server_name="lin",os="linux",instance="10.0.0.2:9100"}'
+        values: '0+15x20'
+      - series: 'windows_cpu_time_total{mode="idle",core="0,0",server_id="w1",server_name="win",os="windows"}'
+        values: '0+30x20'
+      - series: 'node_memory_MemAvailable_bytes{server_id="l1",server_name="lin",os="linux",instance="10.0.0.1:9100"}'
+        values: '25x20'
+      - series: 'node_memory_MemTotal_bytes{server_id="l1",server_name="lin",os="linux",instance="10.0.0.1:9100"}'
+        values: '100x20'
+      - series: 'node_memory_MemAvailable_bytes{server_id="l1",server_name="lin",os="linux",instance="10.0.0.2:9100"}'
+        values: '25x20'
+      - series: 'node_memory_MemTotal_bytes{server_id="l1",server_name="lin",os="linux",instance="10.0.0.2:9100"}'
+        values: '100x20'
+      - series: 'windows_memory_available_bytes{server_id="w1",server_name="win",os="windows"}'
+        values: '40x20'
+      - series: 'windows_memory_physical_total_bytes{server_id="w1",server_name="win",os="windows"}'
+        values: '100x20'
+      - series: 'node_filesystem_avail_bytes{server_id="l1",server_name="lin",os="linux",device="/dev/sda1",mountpoint="/",fstype="ext4"}'
+        values: '40x20'
+      - series: 'node_filesystem_size_bytes{server_id="l1",server_name="lin",os="linux",device="/dev/sda1",mountpoint="/",fstype="ext4"}'
+        values: '100x20'
+      - series: 'node_filesystem_avail_bytes{server_id="l1",server_name="lin",os="linux",device="/dev/sdb1",mountpoint="/data",fstype="ext4"}'
+        values: '10x20'
+      - series: 'node_filesystem_size_bytes{server_id="l1",server_name="lin",os="linux",device="/dev/sdb1",mountpoint="/data",fstype="ext4"}'
+        values: '100x20'
+      - series: 'node_filesystem_avail_bytes{server_id="l1",server_name="lin",os="linux",device="tmpfs",mountpoint="/run",fstype="tmpfs"}'
+        values: '0x20'
+      - series: 'node_filesystem_size_bytes{server_id="l1",server_name="lin",os="linux",device="tmpfs",mountpoint="/run",fstype="tmpfs"}'
+        values: '100x20'
+      - series: 'windows_logical_disk_free_bytes{server_id="w1",server_name="win",os="windows",volume="C:"}'
+        values: '20x20'
+      - series: 'windows_logical_disk_size_bytes{server_id="w1",server_name="win",os="windows",volume="C:"}'
+        values: '100x20'
+      - series: 'windows_logical_disk_free_bytes{server_id="w1",server_name="win",os="windows",volume="D:"}'
+        values: '80x20'
+      - series: 'windows_logical_disk_size_bytes{server_id="w1",server_name="win",os="windows",volume="D:"}'
+        values: '100x20'
+      - series: 'windows_logical_disk_free_bytes{server_id="w1",server_name="win",os="windows",volume="HarddiskVolume1"}'
+        values: '0x20'
+      - series: 'windows_logical_disk_size_bytes{server_id="w1",server_name="win",os="windows",volume="HarddiskVolume1"}'
+        values: '100x20'
+    promql_expr_test:
+      - expr: unidash:cpu_percent
+        eval_time: 10m
+        exp_samples:
+          - labels: 'unidash:cpu_percent{server_id="l1",server_name="lin",os="linux"}'
+            value: 75
+          - labels: 'unidash:cpu_percent{server_id="w1",server_name="win",os="windows"}'
+            value: 50
+      - expr: unidash:memory_percent
+        eval_time: 10m
+        exp_samples:
+          - labels: 'unidash:memory_percent{server_id="l1",server_name="lin",os="linux"}'
+            value: 75
+          - labels: 'unidash:memory_percent{server_id="w1",server_name="win",os="windows"}'
+            value: 60
+      - expr: unidash:disk_percent
+        eval_time: 10m
+        exp_samples:
+          - labels: 'unidash:disk_percent{server_id="l1",server_name="lin",os="linux"}'
+            value: 75
+          - labels: 'unidash:disk_percent{server_id="w1",server_name="win",os="windows"}'
+            value: 50
+
+  # ---- Availability, recorded -----------------------------------------------
+  # A laptop whose office address never answers is up while its home address
+  # does: one series, 1. A machine down at every address is 0. A network
+  # device on the SNMP job is counted like any host. An inactive machine is
+  # not recorded at all - its time off is not downtime - and neither is a
+  # series from any job but the two fleet ones.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",server_id="lap",server_name="laptop",os="windows",server_state="active",instance="10.0.0.5:9182"}'
+        values: '0x20'
+      - series: 'up{job="unidash",server_id="lap",server_name="laptop",os="windows",server_state="active",instance="192.168.1.5:9182"}'
+        values: '1x20'
+      - series: 'up{job="unidash",server_id="dead",server_name="old",os="linux",server_state="active",instance="10.0.0.6:9100"}'
+        values: '0x20'
+      - series: 'up{job="unidash_snmp",server_id="sw",server_name="switch",os="network",server_state="active",instance="10.0.0.7:161"}'
+        values: '1x20'
+      - series: 'up{job="unidash",server_id="spare",server_name="spare",os="linux",server_state="inactive",instance="10.0.0.8:9100"}'
+        values: '0x20'
+      - series: 'up{job="unidash_process",server_id="dead",server_name="old",os="linux",server_state="active",instance="10.0.0.6:9256"}'
+        values: '1x20'
+    promql_expr_test:
+      - expr: unidash_up_by_server
+        eval_time: 10m
+        exp_samples:
+          - labels: 'unidash_up_by_server{server_id="lap",server_name="laptop",os="windows"}'
+            value: 1
+          - labels: 'unidash_up_by_server{server_id="dead",server_name="old",os="linux"}'
+            value: 0
+          - labels: 'unidash_up_by_server{server_id="sw",server_name="switch",os="network"}'
+            value: 1
+
+  # ---- Each server's own line ------------------------------------------------
+  # Four Windows machines at 90% memory. A database server's line is 95 and it
+  # stays quiet; a general one's is 80 and it fires, saying 80; one whose
+  # owner lowered its line to 70 fires saying 70; and one with no threshold
+  # series at all (the API's scrape failed) is held to the old fixed 80
+  # rather than silenced. The threshold series carries the labels a real
+  # scrape of the API gives it - its own job, instance, server_name and os -
+  # and the join is on server_id alone, so they do not get in the way.
+  - interval: 1m
+    input_series:
+      - series: 'windows_memory_available_bytes{server_id="db",server_name="sql",os="windows"}'
+        values: '10x20'
+      - series: 'windows_memory_physical_total_bytes{server_id="db",server_name="sql",os="windows"}'
+        values: '100x20'
+      - series: 'windows_memory_available_bytes{server_id="gen",server_name="app",os="windows"}'
+        values: '10x20'
+      - series: 'windows_memory_physical_total_bytes{server_id="gen",server_name="app",os="windows"}'
+        values: '100x20'
+      - series: 'windows_memory_available_bytes{server_id="own",server_name="tuned",os="windows"}'
+        values: '10x20'
+      - series: 'windows_memory_physical_total_bytes{server_id="own",server_name="tuned",os="windows"}'
+        values: '100x20'
+      - series: 'windows_memory_available_bytes{server_id="lost",server_name="orphan",os="windows"}'
+        values: '10x20'
+      - series: 'windows_memory_physical_total_bytes{server_id="lost",server_name="orphan",os="windows"}'
+        values: '100x20'
+      - series: 'unidash_threshold{job="unidash_api",instance="api:8000",server_name="unidash-api",os="internal",server_id="db",metric="memory",level="warn"}'
+        values: '95x20'
+      - series: 'unidash_threshold{job="unidash_api",instance="api:8000",server_name="unidash-api",os="internal",server_id="gen",metric="memory",level="warn"}'
+        values: '80x20'
+      - series: 'unidash_threshold{job="unidash_api",instance="api:8000",server_name="unidash-api",os="internal",server_id="own",metric="memory",level="warn"}'
+        values: '70x20'
+      - series: 'unidash_threshold{job="unidash_api",instance="api:8000",server_name="unidash-api",os="internal",server_id="db",metric="memory",level="crit"}'
+        values: '98x20'
+      - series: 'unidash_active{server_id="db"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="gen"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="own"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="lost"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighMemoryWindows
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: gen
+              server_name: app
+              os: windows
+            exp_annotations:
+              title: 'High memory'
+              summary: 'app memory at 90%'
+              description: 'Above the 80% limit for 5 minutes.'
+              value: '90%'
+              threshold: '80%'
+          - exp_labels:
+              severity: warning
+              server_id: own
+              server_name: tuned
+              os: windows
+            exp_annotations:
+              title: 'High memory'
+              summary: 'tuned memory at 90%'
+              description: 'Above the 70% limit for 5 minutes.'
+              value: '90%'
+              threshold: '70%'
+          - exp_labels:
+              severity: warning
+              server_id: lost
+              server_name: orphan
+              os: windows
+            exp_annotations:
+              title: 'High memory'
+              summary: 'orphan memory at 90%'
+              description: 'Above the 80% limit for 5 minutes.'
+              value: '90%'
+              threshold: '80%'
+
+  # The same on Linux, for CPU: a web server's line is 85, so 82% is a busy
+  # hour and not an alert; a general server at 82% is over its 80.
+  - interval: 1m
+    input_series:
+      - series: 'node_cpu_seconds_total{mode="idle",cpu="0",server_id="web",server_name="front",os="linux"}'
+        values: '0+10.8x20'
+      - series: 'node_cpu_seconds_total{mode="idle",cpu="0",server_id="gen",server_name="app",os="linux"}'
+        values: '0+10.8x20'
+      - series: 'unidash_threshold{job="unidash_api",server_id="web",metric="cpu",level="warn"}'
+        values: '85x20'
+      - series: 'unidash_threshold{job="unidash_api",server_id="gen",metric="cpu",level="warn"}'
+        values: '80x20'
+      - series: 'unidash_active{server_id="web"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="gen"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HighCPULinux
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: gen
+              server_name: app
+              os: linux
+            exp_annotations:
+              title: 'High CPU'
+              summary: 'app CPU at 82%'
+              description: 'Above the 80% limit for 5 minutes.'
+              value: '82%'
+              threshold: '80%'
+      - eval_time: 15m
+        alertname: HighCPUWindows
+        exp_alerts: []
+
+  # Disk, per volume: a file server's line is 92, so a share at 90% is what
+  # it is for; the general server's C: at 90% is over its 85 and the alert
+  # names the volume, while its D: at 50% is not in it.
+  - interval: 1m
+    input_series:
+      - series: 'windows_logical_disk_free_bytes{server_id="fs",server_name="share",os="windows",volume="E:"}'
+        values: '10x20'
+      - series: 'windows_logical_disk_size_bytes{server_id="fs",server_name="share",os="windows",volume="E:"}'
+        values: '100x20'
+      - series: 'windows_logical_disk_free_bytes{server_id="gen",server_name="app",os="windows",volume="C:"}'
+        values: '10x20'
+      - series: 'windows_logical_disk_size_bytes{server_id="gen",server_name="app",os="windows",volume="C:"}'
+        values: '100x20'
+      - series: 'windows_logical_disk_free_bytes{server_id="gen",server_name="app",os="windows",volume="D:"}'
+        values: '50x20'
+      - series: 'windows_logical_disk_size_bytes{server_id="gen",server_name="app",os="windows",volume="D:"}'
+        values: '100x20'
+      - series: 'unidash_threshold{job="unidash_api",server_id="fs",metric="disk",level="warn"}'
+        values: '92x20'
+      - series: 'unidash_threshold{job="unidash_api",server_id="gen",metric="disk",level="warn"}'
+        values: '85x20'
+      - series: 'unidash_active{server_id="fs"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="gen"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DiskFullWindows
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              server_id: gen
+              server_name: app
+              os: windows
+              volume: 'C:'
+            exp_annotations:
+              title: 'Disk nearly full'
+              summary: 'app disk C: at 90%'
+              description: 'Above the 85% limit for 10 minutes.'
+              value: '90%'
+              threshold: '85%'
+
+  # With no threshold series the fixed 85 still holds for a filesystem.
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{server_id="l1",server_name="lin",os="linux",device="/dev/sda1",mountpoint="/",fstype="ext4"}'
+        values: '10x20'
+      - series: 'node_filesystem_size_bytes{server_id="l1",server_name="lin",os="linux",device="/dev/sda1",mountpoint="/",fstype="ext4"}'
+        values: '100x20'
+      - series: 'unidash_active{server_id="l1"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DiskFullLinux
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              server_id: l1
+              server_name: lin
+              os: linux
+              device: /dev/sda1
+              mountpoint: /
+              fstype: ext4
+            exp_annotations:
+              title: 'Disk nearly full'
+              summary: 'lin disk / at 90%'
+              description: 'Above the 85% limit for 10 minutes.'
+              value: '90%'
+              threshold: '85%'
+
+  # An outside watcher that announced until t=0 and then fell silent: pending
+  # from 10 minutes, firing from 15. One heard a moment ago never fires, and
+  # one silent for over a week is taken as retired.
+  - interval: 1m
+    input_series:
+      - series: 'unidash_outside_watcher_seen_timestamp_seconds{job="unidash_api",server_id="w1",server_name="wlap"}'
+        values: '0x30'
+      - series: 'unidash_outside_watcher_seen_timestamp_seconds{job="unidash_api",server_id="w2",server_name="alive"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: OutsideWatcherSilent
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: OutsideWatcherSilent
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: unidash_api
+              server_id: w1
+              server_name: wlap
+            exp_annotations:
+              title: 'Outside watcher silent'
+              summary: 'The outside watcher on wlap has not been heard for 16m 0s'
+              description: 'The agent on wlap watches UniDash from outside and tells Cliq when it stops answering, and it has not announced for 16m 0s. Until it is back, nothing would report UniDash itself being down. Check that the machine is on and on a network that can reach UniDash, and that its agent runs (Windows: the "UniDash agent" task; Linux: `journalctl -u unidash-agent`).'
+              value: '16m 0s'
+              threshold: '10m'
+  - interval: 1h
+    input_series:
+      - series: 'unidash_outside_watcher_seen_timestamp_seconds{job="unidash_api",server_id="w1",server_name="gone"}'
+        values: '0x200'
+    alert_rule_test:
+      - eval_time: 170h
+        alertname: OutsideWatcherSilent
+        exp_alerts: []
+
+  # ---- Network devices --------------------------------------------------------
+  # One switch, core-sw1, scraped through snmp-exporter. Four enabled or
+  # disabled ports, and only one of them is news: Gi0/1 carried a link for
+  # half an hour and lost it. Gi0/2 has never had one (an unused port), Gi0/3
+  # was switched off, and Vlan10 is virtual - its state follows a port's.
+  - interval: 1m
+    input_series:
+      - series: 'ifAdminStatus{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="1",ifName="Gi0/1",ifAlias="uplink",ifDescr="GigabitEthernet0/1"}'
+        values: '1x80'
+      - series: 'ifOperStatus{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="1",ifName="Gi0/1",ifAlias="uplink",ifDescr="GigabitEthernet0/1"}'
+        values: '1x30 2x50'
+      - series: 'ifType_info{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="1",ifName="Gi0/1",ifAlias="uplink",ifDescr="GigabitEthernet0/1",ifType="ethernetCsmacd"}'
+        values: '1x80'
+      - series: 'ifAdminStatus{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="2",ifName="Gi0/2",ifDescr="GigabitEthernet0/2"}'
+        values: '1x80'
+      - series: 'ifOperStatus{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="2",ifName="Gi0/2",ifDescr="GigabitEthernet0/2"}'
+        values: '2x80'
+      - series: 'ifType_info{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="2",ifName="Gi0/2",ifDescr="GigabitEthernet0/2",ifType="ethernetCsmacd"}'
+        values: '1x80'
+      - series: 'ifAdminStatus{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="3",ifName="Gi0/3",ifDescr="GigabitEthernet0/3"}'
+        values: '1x30 2x50'
+      - series: 'ifOperStatus{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="3",ifName="Gi0/3",ifDescr="GigabitEthernet0/3"}'
+        values: '1x30 2x50'
+      - series: 'ifType_info{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="3",ifName="Gi0/3",ifDescr="GigabitEthernet0/3",ifType="ethernetCsmacd"}'
+        values: '1x80'
+      - series: 'ifAdminStatus{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="10",ifName="Vlan10",ifDescr="Vlan10"}'
+        values: '1x80'
+      - series: 'ifOperStatus{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="10",ifName="Vlan10",ifDescr="Vlan10"}'
+        values: '1x30 2x50'
+      - series: 'ifType_info{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="10",ifName="Vlan10",ifDescr="Vlan10",ifType="propVirtual"}'
+        values: '1x80'
+      - series: 'unidash_active{server_id="s9"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: NetworkInterfaceDown
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NetworkInterfaceDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s9
+              server_name: core-sw1
+              ifName: Gi0/1
+              ifAlias: uplink
+            exp_annotations:
+              title: 'Interface down'
+              summary: 'core-sw1 Gi0/1 is down'
+              description: 'Gi0/1 (uplink) on core-sw1 is enabled but has had no link for 5 minutes.'
+
+  # Twenty errors a minute on one port for a quarter of an hour; five a
+  # minute on another is below the line.
+  - interval: 1m
+    input_series:
+      - series: 'ifInErrors{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="1",ifName="Gi0/1"}'
+        values: '0+15x30'
+      - series: 'ifOutErrors{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="1",ifName="Gi0/1"}'
+        values: '0+5x30'
+      - series: 'ifInErrors{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="2",ifName="Gi0/2"}'
+        values: '0+5x30'
+      - series: 'ifOutErrors{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="2",ifName="Gi0/2"}'
+        values: '0x30'
+      - series: 'unidash_active{server_id="s9"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: NetworkInterfaceErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s9
+              server_name: core-sw1
+              ifName: Gi0/1
+            exp_annotations:
+              title: 'Interface errors'
+              summary: 'core-sw1 Gi0/1 at 20 errors a minute'
+              description: 'Gi0/1 on core-sw1 has counted more than 10 errors a minute for 10 minutes - usually the cable, the optic or a duplex mismatch.'
+              value: '20/min'
+              threshold: '10/min'
+
+  # A 1 Gbit/s port receiving 900 Mbit/s: 90% inbound, and only inbound. A
+  # port that reports no speed is never "saturated".
+  - interval: 1m
+    input_series:
+      - series: 'ifHCInOctets{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="1",ifName="Gi0/1",ifAlias="uplink"}'
+        values: '0+6750000000x30'
+      - series: 'ifHCOutOctets{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="1",ifName="Gi0/1",ifAlias="uplink"}'
+        values: '0+75000000x30'
+      - series: 'ifHighSpeed{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="1",ifName="Gi0/1",ifAlias="uplink"}'
+        values: '1000x30'
+      - series: 'ifHCInOctets{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="5",ifName="Tu0"}'
+        values: '0+6750000000x30'
+      - series: 'ifHighSpeed{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",ifIndex="5",ifName="Tu0"}'
+        values: '0x30'
+      - series: 'unidash_active{server_id="s9"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: NetworkLinkSaturated
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s9
+              server_name: core-sw1
+              ifName: Gi0/1
+              ifAlias: uplink
+              direction: in
+            exp_annotations:
+              title: 'Link saturated'
+              summary: 'core-sw1 Gi0/1 in at 90%'
+              description: 'Gi0/1 (uplink) on core-sw1 has run above 85% of its link speed (inbound) for 10 minutes.'
+              value: '90%'
+              threshold: '85%'
+
+  # Up for a while, then back to zero at 31m: a restart, shown for the hour
+  # after it and then gone.
+  - interval: 1m
+    input_series:
+      - series: 'sysUpTime{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1"}'
+        values: '100000+6000x30 0+6000x90'
+      - series: 'unidash_active{server_id="s9"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: NetworkDeviceRebooted
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NetworkDeviceRebooted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s9
+              server_name: core-sw1
+            exp_annotations:
+              title: 'Device restarted'
+              summary: 'core-sw1 restarted'
+              description: 'core-sw1 has restarted in the last hour (its uptime went back to zero).'
+      - eval_time: 100m
+        alertname: NetworkDeviceRebooted
+        exp_alerts: []
+
+  # A device's `up` comes from the snmp job, and that alone must make it
+  # active: no unidash_active is given here, so the CPU rule firing proves
+  # the recording rule reads unidash_snmp. Two CPUs at 90 and 88.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",os="network",server_state="active",host_server_id="s9"}'
+        values: '1x20'
+      - series: 'hrProcessorLoad{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",hrDeviceIndex="1"}'
+        values: '90x20'
+      - series: 'hrProcessorLoad{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",hrDeviceIndex="2"}'
+        values: '88x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NetworkDeviceHighCPU
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s9
+              server_name: core-sw1
+            exp_annotations:
+              title: 'High CPU'
+              summary: 'core-sw1 CPU at 89%'
+              description: 'Above the 85% limit for 10 minutes.'
+              value: '89%'
+              threshold: '85%'
+
+  # RAM at 90% of its pool; the full flash pool beside it is storage, not
+  # memory, and the pools count in different units.
+  - interval: 1m
+    input_series:
+      - series: 'hrStorageUsed{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",hrStorageIndex="1",hrStorageDescr="Physical memory",hrStorageType="1.3.6.1.2.1.25.2.1.2"}'
+        values: '900x20'
+      - series: 'hrStorageSize{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",hrStorageIndex="1",hrStorageDescr="Physical memory",hrStorageType="1.3.6.1.2.1.25.2.1.2"}'
+        values: '1000x20'
+      - series: 'hrStorageAllocationUnits{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",hrStorageIndex="1",hrStorageDescr="Physical memory",hrStorageType="1.3.6.1.2.1.25.2.1.2"}'
+        values: '1024x20'
+      - series: 'hrStorageUsed{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",hrStorageIndex="2",hrStorageDescr="flash",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '4096x20'
+      - series: 'hrStorageSize{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",hrStorageIndex="2",hrStorageDescr="flash",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '4096x20'
+      - series: 'hrStorageAllocationUnits{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",hrStorageIndex="2",hrStorageDescr="flash",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '512x20'
+      - series: 'unidash_active{server_id="s9"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NetworkDeviceHighMemory
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s9
+              server_name: core-sw1
+            exp_annotations:
+              title: 'High memory'
+              summary: 'core-sw1 memory at 90%'
+              description: 'Above the 85% limit for 10 minutes.'
+              value: '90%'
+              threshold: '85%'
+
+  # ---- By device type ------------------------------------------------------
+  # Four UPSs, one per dialect: APC on battery (and, like a real APC card,
+  # also answering RFC 1628 - where it says normal(3); the vendor's answer is
+  # the one read), CyberPower onBattery(3), RFC 1628 battery(5), and an
+  # RFC 1628 UPS on mains. A fifth on battery is not active: no alert.
+  - interval: 1m
+    input_series:
+      - series: 'upsBasicOutputStatus{job="unidash_snmp",instance="10.0.5.1:161",server_id="u1",server_name="ups-apc",upsBasicOutputStatus="onBattery"}'
+        values: '1x10'
+      - series: 'upsBasicOutputStatus{job="unidash_snmp",instance="10.0.5.1:161",server_id="u1",server_name="ups-apc",upsBasicOutputStatus="onLine"}'
+        values: '0x10'
+      - series: 'upsOutputSource{job="unidash_snmp",instance="10.0.5.1:161",server_id="u1",server_name="ups-apc"}'
+        values: '3x10'
+      - series: 'upsBaseOutputStatus{job="unidash_snmp",instance="10.0.5.2:161",server_id="u2",server_name="ups-cps"}'
+        values: '3x10'
+      - series: 'upsOutputSource{job="unidash_snmp",instance="10.0.5.3:161",server_id="u3",server_name="ups-rfc"}'
+        values: '5x10'
+      - series: 'upsOutputSource{job="unidash_snmp",instance="10.0.5.4:161",server_id="u4",server_name="ups-mains"}'
+        values: '3x10'
+      - series: 'upsOutputSource{job="unidash_snmp",instance="10.0.5.5:161",server_id="u5",server_name="ups-spare"}'
+        values: '5x10'
+      - series: 'unidash_active{server_id="u1"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="u2"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="u3"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="u4"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: UPSOnBattery
+        exp_alerts:
+          - exp_labels: {severity: critical, server_id: u1, server_name: ups-apc}
+            exp_annotations:
+              title: 'UPS on battery'
+              summary: 'ups-apc is running on battery'
+              description: 'ups-apc has been running on its battery for a minute: the power to it is out.'
+          - exp_labels: {severity: critical, server_id: u2, server_name: ups-cps}
+            exp_annotations:
+              title: 'UPS on battery'
+              summary: 'ups-cps is running on battery'
+              description: 'ups-cps has been running on its battery for a minute: the power to it is out.'
+          - exp_labels: {severity: critical, server_id: u3, server_name: ups-rfc}
+            exp_annotations:
+              title: 'UPS on battery'
+              summary: 'ups-rfc is running on battery'
+              description: 'ups-rfc has been running on its battery for a minute: the power to it is out.'
+
+  # Runtime and charge in every unit they come in: APC seconds (5 min left),
+  # CyberPower ticks (20 min left, but 15% charge), RFC 1628 minutes (30 min,
+  # 90% - fine) and RFC 1628 at 5 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'upsAdvBatteryRunTimeRemaining_seconds{job="unidash_snmp",instance="10.0.5.1:161",server_id="u1",server_name="ups-apc"}'
+        values: '300x10'
+      - series: 'upsAdvBatteryCapacity{job="unidash_snmp",instance="10.0.5.1:161",server_id="u1",server_name="ups-apc"}'
+        values: '60x10'
+      - series: 'upsAdvanceBatteryRunTimeRemaining{job="unidash_snmp",instance="10.0.5.2:161",server_id="u2",server_name="ups-cps"}'
+        values: '120000x10'
+      - series: 'upsAdvanceBatteryCapacity{job="unidash_snmp",instance="10.0.5.2:161",server_id="u2",server_name="ups-cps"}'
+        values: '15x10'
+      - series: 'upsEstimatedMinutesRemaining{job="unidash_snmp",instance="10.0.5.3:161",server_id="u3",server_name="ups-rfc"}'
+        values: '30x10'
+      - series: 'upsEstimatedChargeRemaining{job="unidash_snmp",instance="10.0.5.3:161",server_id="u3",server_name="ups-rfc"}'
+        values: '90x10'
+      - series: 'upsEstimatedMinutesRemaining{job="unidash_snmp",instance="10.0.5.4:161",server_id="u4",server_name="ups-short"}'
+        values: '5x10'
+      - series: 'unidash_active{server_id="u1"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="u2"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="u3"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="u4"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: UPSBatteryLow
+        exp_alerts:
+          - exp_labels: {severity: critical, server_id: u1, server_name: ups-apc}
+            exp_annotations:
+              title: 'UPS battery low'
+              summary: 'ups-apc battery is low'
+              description: 'ups-apc has under 10 minutes of runtime or under 20% charge left.'
+              threshold: '10 min or 20%'
+          - exp_labels: {severity: critical, server_id: u2, server_name: ups-cps}
+            exp_annotations:
+              title: 'UPS battery low'
+              summary: 'ups-cps battery is low'
+              description: 'ups-cps has under 10 minutes of runtime or under 20% charge left.'
+              threshold: '10 min or 20%'
+          - exp_labels: {severity: critical, server_id: u4, server_name: ups-short}
+            exp_annotations:
+              title: 'UPS battery low'
+              summary: 'ups-short battery is low'
+              description: 'ups-short has under 10 minutes of runtime or under 20% charge left.'
+              threshold: '10 min or 20%'
+
+  # Load: APC's high-precision column at 95, an RFC 1628 UPS whose second
+  # phase is at 93 (the first at 50), a PowerCom at 40.
+  - interval: 1m
+    input_series:
+      - series: 'upsHighPrecOutputLoad{job="unidash_snmp",instance="10.0.5.1:161",server_id="u1",server_name="ups-apc"}'
+        values: '95x10'
+      - series: 'upsAdvOutputLoad{job="unidash_snmp",instance="10.0.5.1:161",server_id="u1",server_name="ups-apc"}'
+        values: '94x10'
+      - series: 'upsOutputPercentLoad{job="unidash_snmp",instance="10.0.5.3:161",server_id="u3",server_name="ups-rfc",upsOutputLineIndex="1"}'
+        values: '50x10'
+      - series: 'upsOutputPercentLoad{job="unidash_snmp",instance="10.0.5.3:161",server_id="u3",server_name="ups-rfc",upsOutputLineIndex="2"}'
+        values: '93x10'
+      - series: 'upsSmartOutputLoad{job="unidash_snmp",instance="10.0.5.6:161",server_id="u6",server_name="ups-pcm"}'
+        values: '40x10'
+      - series: 'unidash_active{server_id="u1"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="u3"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="u6"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: UPSOverload
+        exp_alerts:
+          - exp_labels: {severity: warning, server_id: u1, server_name: ups-apc}
+            exp_annotations:
+              title: 'UPS overloaded'
+              summary: 'ups-apc load at 95%'
+              description: 'ups-apc has carried more than 90% of its rated load for 5 minutes.'
+              value: '95%'
+              threshold: '90%'
+          - exp_labels: {severity: warning, server_id: u3, server_name: ups-rfc}
+            exp_annotations:
+              title: 'UPS overloaded'
+              summary: 'ups-rfc load at 93%'
+              description: 'ups-rfc has carried more than 90% of its rated load for 5 minutes.'
+              value: '93%'
+              threshold: '90%'
+
+  # PDUs judged by their own limits: an APC phase nearOverload(3), a Sentry4
+  # line at 85.0% of capacity, a Raritan inlet above its upper warning; a
+  # Sentry3 feed at normal(0) and a Raritan inlet at normal are not.
+  - interval: 1m
+    input_series:
+      - series: 'rPDU2PhaseStatusLoadState{job="unidash_snmp",instance="10.0.6.1:161",server_id="p1",server_name="pdu-apc",rPDU2PhaseStatusIndex="1"}'
+        values: '3x10'
+      - series: 'st4LineCurrentUtilized{job="unidash_snmp",instance="10.0.6.2:161",server_id="p2",server_name="pdu-st4",st4UnitIndex="1",st4InputCordIndex="1",st4LineIndex="1"}'
+        values: '850x10'
+      - series: 'st4LineCurrentStatus{job="unidash_snmp",instance="10.0.6.2:161",server_id="p2",server_name="pdu-st4",st4UnitIndex="1",st4InputCordIndex="1",st4LineIndex="1"}'
+        values: '0x10'
+      - series: 'measurementsInletSensorState{job="unidash_snmp",instance="10.0.6.3:161",server_id="p3",server_name="pdu-rar",pduId="1",inletId="1",sensorType="rmsCurrent",measurementsInletSensorState="aboveUpperWarning"}'
+        values: '1x10'
+      - series: 'measurementsInletSensorState{job="unidash_snmp",instance="10.0.6.3:161",server_id="p3",server_name="pdu-rar",pduId="1",inletId="1",sensorType="rmsCurrent",measurementsInletSensorState="normal"}'
+        values: '0x10'
+      - series: 'infeedLoadStatus{job="unidash_snmp",instance="10.0.6.4:161",server_id="p4",server_name="pdu-st3",towerIndex="1",infeedIndex="1"}'
+        values: '0x10'
+      - series: 'measurementsInletSensorState{job="unidash_snmp",instance="10.0.6.5:161",server_id="p5",server_name="pdu-ok",pduId="1",inletId="1",sensorType="rmsCurrent",measurementsInletSensorState="normal"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="p1"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="p2"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="p3"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="p4"}'
+        values: '1x10'
+      - series: 'unidash_active{server_id="p5"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: PDULoadHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, server_id: p1, server_name: pdu-apc}
+            exp_annotations:
+              title: 'PDU load high'
+              summary: 'pdu-apc load is high'
+              description: 'pdu-apc has reported a phase, bank, inlet or line above its own load warning for 5 minutes.'
+          - exp_labels: {severity: warning, server_id: p2, server_name: pdu-st4}
+            exp_annotations:
+              title: 'PDU load high'
+              summary: 'pdu-st4 load is high'
+              description: 'pdu-st4 has reported a phase, bank, inlet or line above its own load warning for 5 minutes.'
+          - exp_labels: {severity: warning, server_id: p3, server_name: pdu-rar}
+            exp_annotations:
+              title: 'PDU load high'
+              summary: 'pdu-rar load is high'
+              description: 'pdu-rar has reported a phase, bank, inlet or line above its own load warning for 5 minutes.'
+
+  # Temperatures in every unit: a NetBotz at 35.0, an AKCP probe set to
+  # Fahrenheit at 100 (37.8), an ENTITY-SENSOR-MIB sensor reading 345 with
+  # one decimal place (34.5); an ENTITY-SENSOR-MIB sensor in milli-degrees
+  # (25000 at scale milli(8) = 25.0), one reporting unavailable(2) at 99,
+  # and an AKCP probe in Celsius at 25 are not hot.
+  - interval: 1m
+    input_series:
+      - series: 'tempSensorValue{job="unidash_snmp",instance="10.0.7.1:161",server_id="e1",server_name="env-nbz",tempSensorId="nbHawk_T1",tempSensorLabel="Rack 4 top"}'
+        values: '35x15'
+      - series: 'sensorProbeTempDegree{job="unidash_snmp",instance="10.0.7.2:161",server_id="e2",server_name="env-akcp",sensorProbeTempIndex="0",sensorProbeTempDescription="Cold aisle"}'
+        values: '100x15'
+      - series: 'sensorProbeTempDegreeType{job="unidash_snmp",instance="10.0.7.2:161",server_id="e2",server_name="env-akcp",sensorProbeTempIndex="0"}'
+        values: '0x15'
+      - series: 'sensorProbeTempOnline{job="unidash_snmp",instance="10.0.7.2:161",server_id="e2",server_name="env-akcp",sensorProbeTempIndex="0"}'
+        values: '1x15'
+      - series: 'sensorProbeTempDegree{job="unidash_snmp",instance="10.0.7.2:161",server_id="e2",server_name="env-akcp",sensorProbeTempIndex="1",sensorProbeTempDescription="Hot aisle"}'
+        values: '25x15'
+      - series: 'sensorProbeTempDegreeType{job="unidash_snmp",instance="10.0.7.2:161",server_id="e2",server_name="env-akcp",sensorProbeTempIndex="1"}'
+        values: '1x15'
+      - series: 'sensorProbeTempOnline{job="unidash_snmp",instance="10.0.7.2:161",server_id="e2",server_name="env-akcp",sensorProbeTempIndex="1"}'
+        values: '1x15'
+      - series: 'entPhySensorValue{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="10",entPhysicalName="Inlet",entPhySensorType="8"}'
+        values: '345x15'
+      - series: 'entPhySensorScale{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="10"}'
+        values: '9x15'
+      - series: 'entPhySensorPrecision{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="10"}'
+        values: '1x15'
+      - series: 'entPhySensorOperStatus{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="10"}'
+        values: '1x15'
+      - series: 'entPhySensorValue{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="11",entPhysicalName="Outlet",entPhySensorType="8"}'
+        values: '25000x15'
+      - series: 'entPhySensorScale{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="11"}'
+        values: '8x15'
+      - series: 'entPhySensorPrecision{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="11"}'
+        values: '0x15'
+      - series: 'entPhySensorOperStatus{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="11"}'
+        values: '1x15'
+      - series: 'entPhySensorValue{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="12",entPhysicalName="Broken",entPhySensorType="8"}'
+        values: '99x15'
+      - series: 'entPhySensorScale{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="12"}'
+        values: '9x15'
+      - series: 'entPhySensorPrecision{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="12"}'
+        values: '0x15'
+      - series: 'entPhySensorOperStatus{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="12"}'
+        values: '2x15'
+      - series: 'unidash_active{server_id="e1"}'
+        values: '1x15'
+      - series: 'unidash_active{server_id="e2"}'
+        values: '1x15'
+      - series: 'unidash_active{server_id="e3"}'
+        values: '1x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SensorTemperatureHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, server_id: e1, server_name: env-nbz, sensor: Rack 4 top}
+            exp_annotations:
+              title: 'Temperature high'
+              summary: 'env-nbz Rack 4 top at 35.0°C'
+              description: 'Rack 4 top on env-nbz has read above 32°C for 10 minutes.'
+              value: '35.0°C'
+              threshold: '32°C'
+          - exp_labels: {severity: warning, server_id: e2, server_name: env-akcp, sensor: Cold aisle}
+            exp_annotations:
+              title: 'Temperature high'
+              summary: 'env-akcp Cold aisle at 37.8°C'
+              description: 'Cold aisle on env-akcp has read above 32°C for 10 minutes.'
+              value: '37.8°C'
+              threshold: '32°C'
+          - exp_labels: {severity: warning, server_id: e3, server_name: env-ent, sensor: Inlet}
+            exp_annotations:
+              title: 'Temperature high'
+              summary: 'env-ent Inlet at 34.5°C'
+              description: 'Inlet on env-ent has read above 32°C for 10 minutes.'
+              value: '34.5°C'
+              threshold: '32°C'
+
+  # Humidity: a NetBotz at 85.0% (tenths, scaled by the module), an AKCP at
+  # 15; an APC management card's temperature-only probe at 0 and an
+  # ENTITY-SENSOR-MIB sensor at 45.0 are in range.
+  - interval: 1m
+    input_series:
+      - series: 'humiSensorValue{job="unidash_snmp",instance="10.0.7.1:161",server_id="e1",server_name="env-nbz",humiSensorId="nbHawk_H1",humiSensorLabel="Rack 4"}'
+        values: '85x20'
+      - series: 'sensorProbeHumidityPercent{job="unidash_snmp",instance="10.0.7.2:161",server_id="e2",server_name="env-akcp",sensorProbeHumidityIndex="0",sensorProbeHumidityDescription="Store room"}'
+        values: '15x20'
+      - series: 'sensorProbeHumidityOnline{job="unidash_snmp",instance="10.0.7.2:161",server_id="e2",server_name="env-akcp",sensorProbeHumidityIndex="0"}'
+        values: '1x20'
+      - series: 'iemStatusProbeCurrentHumid{job="unidash_snmp",instance="10.0.7.4:161",server_id="e4",server_name="ups-card",iemStatusProbeNumber="1"}'
+        values: '0x20'
+      - series: 'iemStatusProbeStatus{job="unidash_snmp",instance="10.0.7.4:161",server_id="e4",server_name="ups-card",iemStatusProbeNumber="1"}'
+        values: '2x20'
+      - series: 'iemStatusProbeName{job="unidash_snmp",instance="10.0.7.4:161",server_id="e4",server_name="ups-card",iemStatusProbeNumber="1",iemStatusProbeName="Probe 1"}'
+        values: '1x20'
+      - series: 'entPhySensorValue{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="20",entPhysicalName="Room RH",entPhySensorType="9"}'
+        values: '450x20'
+      - series: 'entPhySensorScale{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="20"}'
+        values: '9x20'
+      - series: 'entPhySensorPrecision{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="20"}'
+        values: '1x20'
+      - series: 'entPhySensorOperStatus{job="unidash_snmp",instance="10.0.7.3:161",server_id="e3",server_name="env-ent",entPhysicalIndex="20"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="e1"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="e2"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="e3"}'
+        values: '1x20'
+      - series: 'unidash_active{server_id="e4"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 17m
+        alertname: SensorHumidityOutOfRange
+        exp_alerts:
+          - exp_labels: {severity: warning, server_id: e1, server_name: env-nbz, sensor: Rack 4}
+            exp_annotations:
+              title: 'Humidity out of range'
+              summary: 'env-nbz Rack 4 at 85% RH'
+              description: 'Rack 4 on env-nbz has read outside 20-80% relative humidity for 15 minutes.'
+              value: '85%'
+              threshold: '20-80%'
+          - exp_labels: {severity: warning, server_id: e2, server_name: env-akcp, sensor: Store room}
+            exp_annotations:
+              title: 'Humidity out of range'
+              summary: 'env-akcp Store room at 15% RH'
+              description: 'Store room on env-akcp has read outside 20-80% relative humidity for 15 minutes.'
+              value: '15%'
+              threshold: '20-80%'
+
+  # NAS volumes: a Synology RAID group at 95% (it also lists /volume1 in
+  # HOST-RESOURCES-MIB, at 99% here, which is not read for it), a ReadyNAS
+  # volume at 80%, another NAS's fixed disk at 95%; a switch's flash at
+  # 100% is not a NAS volume.
+  - interval: 1m
+    input_series:
+      - series: 'raidTotalSize{job="unidash_snmp",instance="10.0.8.1:161",server_id="n1",server_name="nas-syn",raidIndex="0",raidName="Volume 1"}'
+        values: '1000x15'
+      - series: 'raidFreeSize{job="unidash_snmp",instance="10.0.8.1:161",server_id="n1",server_name="nas-syn",raidIndex="0",raidName="Volume 1"}'
+        values: '50x15'
+      - series: 'hrStorageUsed{job="unidash_snmp",instance="10.0.8.1:161",server_id="n1",server_name="nas-syn",hrStorageIndex="31",hrStorageDescr="/volume1",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '99x15'
+      - series: 'hrStorageSize{job="unidash_snmp",instance="10.0.8.1:161",server_id="n1",server_name="nas-syn",hrStorageIndex="31",hrStorageDescr="/volume1",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '100x15'
+      - series: 'up{job="unidash_snmp",instance="10.0.8.1:161",server_id="n1",server_name="nas-syn",device_type="nas"}'
+        values: '1x15'
+      - series: 'volumeSize{job="unidash_snmp",instance="10.0.8.2:161",server_id="n2",server_name="nas-rdy",volumeNumber="1"}'
+        values: '1000x15'
+      - series: 'volumeFreeSpace{job="unidash_snmp",instance="10.0.8.2:161",server_id="n2",server_name="nas-rdy",volumeNumber="1"}'
+        values: '200x15'
+      - series: 'volumeName{job="unidash_snmp",instance="10.0.8.2:161",server_id="n2",server_name="nas-rdy",volumeNumber="1",volumeName="data"}'
+        values: '1x15'
+      - series: 'hrStorageUsed{job="unidash_snmp",instance="10.0.8.3:161",server_id="n3",server_name="nas-qnap",hrStorageIndex="5",hrStorageDescr="/share/CACHEDEV1_DATA",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '95x15'
+      - series: 'hrStorageSize{job="unidash_snmp",instance="10.0.8.3:161",server_id="n3",server_name="nas-qnap",hrStorageIndex="5",hrStorageDescr="/share/CACHEDEV1_DATA",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '100x15'
+      - series: 'up{job="unidash_snmp",instance="10.0.8.3:161",server_id="n3",server_name="nas-qnap",device_type="nas"}'
+        values: '1x15'
+      - series: 'hrStorageUsed{job="unidash_snmp",instance="10.0.8.4:161",server_id="n4",server_name="core-sw2",hrStorageIndex="2",hrStorageDescr="flash",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '100x15'
+      - series: 'hrStorageSize{job="unidash_snmp",instance="10.0.8.4:161",server_id="n4",server_name="core-sw2",hrStorageIndex="2",hrStorageDescr="flash",hrStorageType="1.3.6.1.2.1.25.2.1.4"}'
+        values: '100x15'
+      - series: 'up{job="unidash_snmp",instance="10.0.8.4:161",server_id="n4",server_name="core-sw2",device_type="switch"}'
+        values: '1x15'
+      - series: 'unidash_active{server_id="n1"}'
+        values: '1x15'
+      - series: 'unidash_active{server_id="n2"}'
+        values: '1x15'
+      - series: 'unidash_active{server_id="n3"}'
+        values: '1x15'
+      - series: 'unidash_active{server_id="n4"}'
+        values: '1x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: NASVolumeFull
+        exp_alerts:
+          - exp_labels: {severity: warning, server_id: n1, server_name: nas-syn, volume: Volume 1}
+            exp_annotations:
+              title: 'NAS volume full'
+              summary: 'nas-syn Volume 1 at 95%'
+              description: 'Volume 1 on nas-syn has been more than 90% full for 10 minutes.'
+              value: '95%'
+              threshold: '90%'
+          - exp_labels: {severity: warning, server_id: n3, server_name: nas-qnap, volume: /share/CACHEDEV1_DATA}
+            exp_annotations:
+              title: 'NAS volume full'
+              summary: 'nas-qnap /share/CACHEDEV1_DATA at 95%'
+              description: '/share/CACHEDEV1_DATA on nas-qnap has been more than 90% full for 10 minutes.'
+              value: '95%'
+              threshold: '90%'
+
+  # A device that stops answering SNMP is down like any server: ServerDown
+  # reads the snmp job's `up` too.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",os="network",server_state="active",host_server_id="s9"}'
+        values: '0x5'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ServerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              server_id: s9
+              server_name: core-sw1
+              os: network
+              host_server_id: s9
+            exp_annotations:
+              title: 'Server unreachable'
+              summary: 'core-sw1 is unreachable'
+              description: 'Prometheus cannot scrape core-sw1 at any of its addresses.'
+
+  # snmp-exporter itself gone: said as itself, not only as every device down.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="snmp_exporter",instance="snmp-exporter:9116",server_name="snmp-exporter",os="internal"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PrometheusTargetMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: snmp_exporter
+              instance: 'snmp-exporter:9116'
+              server_name: snmp-exporter
+              os: internal
+            exp_annotations:
+              summary: 'snmp_exporter is not answering Prometheus'
+              description: 'Prometheus has failed to scrape snmp_exporter at snmp-exporter:9116 for 5 minutes. For unidash_api, a 403 means the metrics token (prometheus/metrics_token in the settings volume) does not match the API''s.'
+
+  # ---- Port flapping, from the devices' own traps and syslog ------------------
+  # Gi0/2 goes down and up five times in six minutes - ten changes - and the
+  # device reports each one twice, as a trap and as a syslog line: counted
+  # once per source and the larger taken, so ten, not twenty. Gi0/3 flaps
+  # twice (four changes, the limit, not over it) and stays quiet. By 20m the
+  # flapping has stopped and the alert has ended. The same flapping on a
+  # device marked inactive (s8) says nothing.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash_snmp",instance="10.0.0.9:161",server_id="s9",server_name="core-sw1",os="network",server_state="active"}'
+        values: '1x30'
+      - series: 'up{job="unidash_snmp",instance="10.0.0.8:161",server_id="s8",server_name="spare-sw",os="network",server_state="inactive"}'
+        values: '1x30'
+      - series: 'unidash_device_link_events_total{job="unidash_events",server_id="s9",server_name="core-sw1",port="Gi0/2",event="down",source="trap"}'
+        values: '0+1x5 5x25'
+      - series: 'unidash_device_link_events_total{job="unidash_events",server_id="s9",server_name="core-sw1",port="Gi0/2",event="up",source="trap"}'
+        values: '0+1x5 5x25'
+      - series: 'unidash_device_link_events_total{job="unidash_events",server_id="s9",server_name="core-sw1",port="Gi0/2",event="down",source="syslog"}'
+        values: '0+1x5 5x25'
+      - series: 'unidash_device_link_events_total{job="unidash_events",server_id="s9",server_name="core-sw1",port="Gi0/2",event="up",source="syslog"}'
+        values: '0+1x5 5x25'
+      - series: 'unidash_device_link_events_total{job="unidash_events",server_id="s9",server_name="core-sw1",port="Gi0/3",event="down",source="trap"}'
+        values: '0+1x2 2x28'
+      - series: 'unidash_device_link_events_total{job="unidash_events",server_id="s9",server_name="core-sw1",port="Gi0/3",event="up",source="trap"}'
+        values: '0+1x2 2x28'
+      - series: 'unidash_device_link_events_total{job="unidash_events",server_id="s8",server_name="spare-sw",port="Gi0/1",event="down",source="trap"}'
+        values: '0+1x5 5x25'
+      - series: 'unidash_device_link_events_total{job="unidash_events",server_id="s8",server_name="spare-sw",port="Gi0/1",event="up",source="trap"}'
+        values: '0+1x5 5x25'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: NetworkPortFlapping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: s9
+              server_name: core-sw1
+              port: Gi0/2
+            exp_annotations:
+              title: 'Port flapping'
+              summary: 'core-sw1 Gi0/2 is flapping'
+              description: 'Gi0/2 on core-sw1 has changed link state 10 times in 10 minutes - usually the cable, the optic or the device at the other end. The device''s Events panel lists each change.'
+              value: '10 in 10m'
+              threshold: '4 in 10m'
+      - eval_time: 20m
+        alertname: NetworkPortFlapping
+        exp_alerts: []
+
+  # The receiver itself gone: the devices' traps go unheard, and says so.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash_events",instance="events:9465",server_name="unidash-events",os="internal"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PrometheusTargetMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: unidash_events
+              instance: 'events:9465'
+              server_name: unidash-events
+              os: internal
+            exp_annotations:
+              summary: 'unidash_events is not answering Prometheus'
+              description: 'Prometheus has failed to scrape unidash_events at events:9465 for 5 minutes. For unidash_api, a 403 means the metrics token (prometheus/metrics_token in the settings volume) does not match the API''s.'
+
+  # ---- Databases (group unidash-database) -----------------------------------
+  # The host is scraped by the fleet job (up{job="unidash"}), which is what
+  # unidash_active is recorded from; the database exporter by unidash_db, with
+  # the machine's labels plus engine and db_name, as databases.json gives it.
+
+  # Postgres refusing connections while its exporter and machine answer:
+  # pending for two minutes, then DatabaseDown. A MySQL on an INACTIVE machine
+  # in the same state says nothing.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",server_state="active"}'
+        values: '1x10'
+      - series: 'pg_up{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",server_state="active",engine="postgres",db_name="orders"}'
+        values: '0x10'
+      - series: 'up{job="unidash",instance="10.0.0.6:9100",server_id="d2",server_name="spare",server_state="inactive"}'
+        values: '1x10'
+      - series: 'mysql_up{job="unidash_db",instance="10.0.0.6:9104",server_id="d2",server_name="spare",server_state="inactive",engine="mysql"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DatabaseDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: DatabaseDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              server_id: d1
+              server_name: dbhost
+              engine: postgres
+              db_name: orders
+            exp_annotations:
+              title: 'Database down'
+              summary: 'dbhost: postgres (orders) is not accepting connections'
+              description: 'The postgres exporter on dbhost answers, but has not been able to connect to the database for 2 minutes. The machine itself is up. The exporter''s log (`journalctl -u postgres_exporter`) says why: refused, authentication failed, or too many connections.'
+
+  # A MySQL with no name, on a machine answering at two addresses: one alert,
+  # and no db_name label rather than an empty one.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.7:9100",server_id="d3",server_name="shop",server_state="active"}'
+        values: '1x10'
+      - series: 'mysql_up{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",server_state="active",engine="mysql"}'
+        values: '0x10'
+      - series: 'mysql_up{job="unidash_db",instance="10.0.1.7:9104",server_id="d3",server_name="shop",server_state="active",engine="mysql"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DatabaseDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              server_id: d3
+              server_name: shop
+              engine: mysql
+            exp_annotations:
+              title: 'Database down'
+              summary: 'shop: mysql is not accepting connections'
+              description: 'The mysql exporter on shop answers, but has not been able to connect to the database for 2 minutes. The machine itself is up. The exporter''s log (`journalctl -u mysqld_exporter`) says why: refused, authentication failed, or too many connections.'
+
+  # The machine itself is down: that is ServerDown's page, not this one's.
+  # And the exporter not answering on a live machine is its own warning.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.8:9100",server_id="d4",server_name="gone",server_state="active"}'
+        values: '0x10'
+      - series: 'pg_up{job="unidash_db",instance="10.0.0.8:9187",server_id="d4",server_name="gone",server_state="active",engine="postgres"}'
+        values: '0x10'
+      - series: 'up{job="unidash",instance="10.0.0.9:9100",server_id="d5",server_name="quiet",server_state="active"}'
+        values: '1x10'
+      - series: 'up{job="unidash_db",instance="10.0.0.9:9187",server_id="d5",server_name="quiet",server_state="active",engine="postgres",db_name="ledger"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DatabaseDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: DatabaseExporterDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: DatabaseExporterDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d5
+              server_name: quiet
+              engine: postgres
+              db_name: ledger
+            exp_annotations:
+              title: 'Database exporter down'
+              summary: 'quiet: the agent is not answering for its postgres database'
+              description: 'Prometheus has not been able to scrape the postgres database page from the agent on quiet for 5 minutes, though the machine answers. Nothing is known about the database meanwhile. Usually the database is listed in UniDash under a name the agent''s agent.json does not have; the agent''s log on the host says (agent/README.md, "Databases").'
+
+  # Connections: Postgres's sessions summed over their states (50 active +
+  # 40 idle of 100) is over the line; MySQL at 80 of 100 is not. The
+  # Postgres machine answers at two addresses and is still one alert.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",server_state="active"}'
+        values: '1x15'
+      - series: 'pg_stat_activity_count{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",datname="orders",state="active"}'
+        values: '50x15'
+      - series: 'pg_stat_activity_count{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",datname="orders",state="idle"}'
+        values: '40x15'
+      - series: 'pg_settings_max_connections{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders"}'
+        values: '100x15'
+      - series: 'pg_stat_activity_count{job="unidash_db",instance="10.0.1.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",datname="orders",state="active"}'
+        values: '90x15'
+      - series: 'pg_settings_max_connections{job="unidash_db",instance="10.0.1.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders"}'
+        values: '100x15'
+      - series: 'up{job="unidash",instance="10.0.0.7:9100",server_id="d3",server_name="shop",server_state="active"}'
+        values: '1x15'
+      - series: 'mysql_global_status_threads_connected{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql"}'
+        values: '80x15'
+      - series: 'mysql_global_variables_max_connections{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql"}'
+        values: '100x15'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DatabaseConnectionsNearLimit
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: DatabaseConnectionsNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d1
+              server_name: dbhost
+              engine: postgres
+              db_name: orders
+            exp_annotations:
+              title: 'Database connections near the limit'
+              summary: 'dbhost: postgres (orders) is using 90% of its connections'
+              description: 'Over 85% of max_connections have been in use for 10 minutes. The next clients past the limit are refused. Usually a pool sized too large for the server, or connections opened and never closed.'
+              value: '90%'
+              threshold: '85%'
+
+  # MySQL near its limit too.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.7:9100",server_id="d3",server_name="shop",server_state="active"}'
+        values: '1x15'
+      - series: 'mysql_global_status_threads_connected{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql"}'
+        values: '148x15'
+      - series: 'mysql_global_variables_max_connections{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql"}'
+        values: '151x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: DatabaseConnectionsNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d3
+              server_name: shop
+              engine: mysql
+            exp_annotations:
+              title: 'Database connections near the limit'
+              summary: 'shop: mysql is using 98.01% of its connections'
+              description: 'Over 85% of max_connections have been in use for 10 minutes. The next clients past the limit are refused. Usually a pool sized too large for the server, or connections opened and never closed.'
+              value: '98.01%'
+              threshold: '85%'
+
+  # Replication: a Postgres replica 400s behind, and a MySQL 8.4 replica
+  # reporting under the newer column name. A primary (lag 0) says nothing.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",server_state="active"}'
+        values: '1x10'
+      - series: 'pg_replication_lag_seconds{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders"}'
+        values: '400x10'
+      - series: 'up{job="unidash",instance="10.0.0.7:9100",server_id="d3",server_name="shop",server_state="active"}'
+        values: '1x10'
+      - series: 'mysql_slave_status_seconds_behind_source{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql",channel_name=""}'
+        values: '3600x10'
+      - series: 'up{job="unidash",instance="10.0.0.9:9100",server_id="d5",server_name="quiet",server_state="active"}'
+        values: '1x10'
+      - series: 'pg_replication_lag_seconds{job="unidash_db",instance="10.0.0.9:9187",server_id="d5",server_name="quiet",engine="postgres"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DatabaseReplicationLag
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d1
+              server_name: dbhost
+              engine: postgres
+              db_name: orders
+            exp_annotations:
+              title: 'Replica behind'
+              summary: 'dbhost: postgres (orders) replica is 6m 40s behind'
+              description: 'This replica has been more than 5 minutes behind its primary for 5 minutes. Reads from it are that stale, and a failover to it now would lose that much.'
+              value: '6m 40s'
+              threshold: '5m'
+          - exp_labels:
+              severity: warning
+              server_id: d3
+              server_name: shop
+              engine: mysql
+            exp_annotations:
+              title: 'Replica behind'
+              summary: 'shop: mysql replica is 1h 0m 0s behind'
+              description: 'This replica has been more than 5 minutes behind its primary for 5 minutes. Reads from it are that stale, and a failover to it now would lose that much.'
+              value: '1h 0m 0s'
+              threshold: '5m'
+
+  # A MySQL replica whose SQL thread has stopped: its lag is NULL and gone,
+  # and only the thread flag says so.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.7:9100",server_id="d3",server_name="shop",server_state="active"}'
+        values: '1x10'
+      - series: 'mysql_slave_status_slave_io_running{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql"}'
+        values: '1x10'
+      - series: 'mysql_slave_status_slave_sql_running{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DatabaseReplicationLag
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: DatabaseReplicationStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d3
+              server_name: shop
+              engine: mysql
+            exp_annotations:
+              title: 'Replication stopped'
+              summary: 'shop: mysql replication has stopped'
+              description: 'A replication thread on this replica has not been running for 5 minutes, so it is falling further behind with every write on the primary. `SHOW REPLICA STATUS\G` on the replica names the error (Last_IO_Error, Last_SQL_Error).'
+
+  # Long transactions, one per engine: a psql session idle in transaction
+  # for 15 minutes; two MySQL queries past the processlist's 600s floor
+  # (1300s between them, 650s each on average); SQL Server's own counter.
+  # A pg_dump open for an hour is a backup, not an incident.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",server_state="active"}'
+        values: '1x10'
+      - series: 'pg_stat_activity_max_tx_duration{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",application_name="psql",backend_type="client backend",state="idle in transaction"}'
+        values: '900x10'
+      - series: 'pg_stat_activity_max_tx_duration{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",application_name="pg_dump",backend_type="client backend",state="active"}'
+        values: '3600x10'
+      - series: 'up{job="unidash",instance="10.0.0.9:9100",server_id="d5",server_name="quiet",server_state="active"}'
+        values: '1x10'
+      - series: 'pg_stat_activity_max_tx_duration{job="unidash_db",instance="10.0.0.9:9187",server_id="d5",server_name="quiet",engine="postgres",application_name="pg_dump",backend_type="client backend",state="active"}'
+        values: '3600x10'
+      - series: 'up{job="unidash",instance="10.0.0.7:9100",server_id="d3",server_name="shop",server_state="active"}'
+        values: '1x10'
+      - series: 'mysql_info_schema_processlist_seconds{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql",command="query",state="sending_data"}'
+        values: '1300x10'
+      - series: 'mysql_info_schema_processlist_threads{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql",command="query",state="sending_data"}'
+        values: '2x10'
+      - series: 'up{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",server_state="active"}'
+        values: '1x10'
+      - series: 'windows_mssql_transactions_longest_transaction_running_seconds{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="MSSQLSERVER"}'
+        values: '700x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DatabaseLongRunningQuery
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d1
+              server_name: dbhost
+              engine: postgres
+              db_name: orders
+            exp_annotations:
+              title: 'Long-running transaction'
+              summary: 'dbhost: a postgres transaction has been running for over 10 minutes'
+              description: 'A transaction on postgres (orders) has been open for over 10 minutes. It may hold locks that other work is waiting behind. Postgres: `SELECT pid, usename, state, now() - xact_start AS age, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start;` names it. MySQL: `SHOW FULL PROCESSLIST`. SQL Server: `sys.dm_tran_active_transactions`.'
+              threshold: '10m'
+          - exp_labels:
+              severity: warning
+              server_id: d3
+              server_name: shop
+              engine: mysql
+            exp_annotations:
+              title: 'Long-running transaction'
+              summary: 'shop: a mysql transaction has been running for over 10 minutes'
+              description: 'A transaction on mysql has been open for over 10 minutes. It may hold locks that other work is waiting behind. Postgres: `SELECT pid, usename, state, now() - xact_start AS age, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start;` names it. MySQL: `SHOW FULL PROCESSLIST`. SQL Server: `sys.dm_tran_active_transactions`.'
+              threshold: '10m'
+          - exp_labels:
+              severity: warning
+              server_id: d6
+              server_name: erp
+              engine: mssql
+            exp_annotations:
+              title: 'Long-running transaction'
+              summary: 'erp: a mssql transaction has been running for over 10 minutes'
+              description: 'A transaction on mssql has been open for over 10 minutes. It may hold locks that other work is waiting behind. Postgres: `SELECT pid, usename, state, now() - xact_start AS age, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start;` names it. MySQL: `SHOW FULL PROCESSLIST`. SQL Server: `sys.dm_tran_active_transactions`.'
+              threshold: '10m'
+
+  # Lock waits: seven Postgres sessions waiting (across two databases), and
+  # SQL Server with six blocked processes. Two InnoDB row-lock waits is an
+  # ordinary afternoon.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",server_state="active"}'
+        values: '1x10'
+      - series: 'pg_stat_activity_count{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",datname="orders",state="active",wait_event_type="Lock"}'
+        values: '3x10'
+      - series: 'pg_stat_activity_count{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",datname="billing",state="active",wait_event_type="Lock"}'
+        values: '4x10'
+      - series: 'pg_stat_activity_count{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",datname="orders",state="active",wait_event_type="IO"}'
+        values: '40x10'
+      - series: 'up{job="unidash",instance="10.0.0.7:9100",server_id="d3",server_name="shop",server_state="active"}'
+        values: '1x10'
+      - series: 'mysql_global_status_innodb_row_lock_current_waits{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql"}'
+        values: '2x10'
+      - series: 'up{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",server_state="active"}'
+        values: '1x10'
+      - series: 'windows_mssql_genstats_blocked_processes{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="MSSQLSERVER"}'
+        values: '6x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DatabaseLocksHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d1
+              server_name: dbhost
+              engine: postgres
+              db_name: orders
+            exp_annotations:
+              title: 'Sessions waiting on locks'
+              summary: 'dbhost: 7 postgres sessions are waiting on locks'
+              description: 'More than 5 sessions on postgres (orders) have been waiting for a lock for 5 minutes - a queue behind whichever transaction holds it, usually one that is also long-running (DatabaseLongRunningQuery).'
+              value: '7'
+              threshold: '5'
+          - exp_labels:
+              severity: warning
+              server_id: d6
+              server_name: erp
+              engine: mssql
+            exp_annotations:
+              title: 'Sessions waiting on locks'
+              summary: 'erp: 6 mssql sessions are waiting on locks'
+              description: 'More than 5 sessions on mssql have been waiting for a lock for 5 minutes - a queue behind whichever transaction holds it, usually one that is also long-running (DatabaseLongRunningQuery).'
+              value: '6'
+              threshold: '5'
+
+  # Deadlocks: one a minute on Postgres, sustained. SQL Server's counter per
+  # lock resource is summed without its _Total, which would double it.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",server_state="active"}'
+        values: '1x30'
+      - series: 'pg_stat_database_deadlocks{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",datid="1",datname="orders"}'
+        values: '0+1x30'
+      - series: 'pg_stat_database_deadlocks{job="unidash_db",instance="10.0.0.5:9187",server_id="d1",server_name="dbhost",engine="postgres",db_name="orders",datid="2",datname="billing"}'
+        values: '5x30'
+      - series: 'up{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",server_state="active"}'
+        values: '1x30'
+      - series: 'windows_mssql_locks_deadlocks{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="MSSQLSERVER",resource="Key"}'
+        values: '0+2x30'
+      - series: 'windows_mssql_locks_deadlocks{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="MSSQLSERVER",resource="_Total"}'
+        values: '0+2x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DatabaseDeadlocks
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: DatabaseDeadlocks
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d1
+              server_name: dbhost
+              engine: postgres
+              db_name: orders
+            exp_annotations:
+              title: 'Database deadlocks'
+              summary: 'dbhost: postgres is deadlocking (1.00 a minute)'
+              description: 'Deadlocks have been happening on postgres (orders) for 15 minutes; each one cancelled a transaction. The database log names the two statements (Postgres logs every deadlock; MySQL: `SHOW ENGINE INNODB STATUS`, "LATEST DETECTED DEADLOCK").'
+              value: '1.00/min'
+              threshold: '0'
+          - exp_labels:
+              severity: warning
+              server_id: d6
+              server_name: erp
+              engine: mssql
+            exp_annotations:
+              title: 'Database deadlocks'
+              summary: 'erp: mssql is deadlocking (2.00 a minute)'
+              description: 'Deadlocks have been happening on mssql for 15 minutes; each one cancelled a transaction. The database log names the two statements (Postgres logs every deadlock; MySQL: `SHOW ENGINE INNODB STATUS`, "LATEST DETECTED DEADLOCK").'
+              value: '2.00/min'
+              threshold: '0'
+
+  # A deadlock counter that stands still is history, not an incident.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.7:9100",server_id="d3",server_name="shop",server_state="active"}'
+        values: '1x30'
+      - series: 'mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total{job="unidash_db",instance="10.0.0.7:9104",server_id="d3",server_name="shop",engine="mysql"}'
+        values: '12x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: DatabaseDeadlocks
+        exp_alerts: []
+
+  # SQL Server's buffer pool: pages lasting 200s, and 85% of reads from
+  # memory. A healthy instance beside it (PLE an hour, 99.9%) is quiet.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",server_state="active"}'
+        values: '1x20'
+      - series: 'windows_mssql_bufman_page_life_expectancy_seconds{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="MSSQLSERVER"}'
+        values: '200x20'
+      - series: 'windows_mssql_bufman_buffer_cache_hits{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="MSSQLSERVER"}'
+        values: '85x20'
+      - series: 'windows_mssql_bufman_buffer_cache_lookups{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="MSSQLSERVER"}'
+        values: '100x20'
+      - series: 'windows_mssql_bufman_page_life_expectancy_seconds{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="REPORTS"}'
+        values: '3600x20'
+      - series: 'windows_mssql_bufman_buffer_cache_hits{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="REPORTS"}'
+        values: '999x20'
+      - series: 'windows_mssql_bufman_buffer_cache_lookups{job="unidash",instance="10.0.0.10:9182",server_id="d6",server_name="erp",mssql_instance="REPORTS"}'
+        values: '1000x20'
+    alert_rule_test:
+      - eval_time: 17m
+        alertname: SQLServerPageLifeExpectancyLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              engine: mssql
+              server_id: d6
+              server_name: erp
+              mssql_instance: MSSQLSERVER
+            exp_annotations:
+              title: 'SQL Server memory pressure'
+              summary: 'erp: SQL Server pages last 3m 20s in memory'
+              description: 'Page life expectancy on MSSQLSERVER has been under 5 minutes for 15 minutes: the buffer pool is too small for the working set, and pages are read from disk again and again. More memory for SQL Server (max server memory), or a query scanning far more than it should.'
+              value: '3m 20s'
+              threshold: '5m'
+      - eval_time: 17m
+        alertname: SQLServerBufferCacheHitRatioLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              engine: mssql
+              server_id: d6
+              server_name: erp
+              mssql_instance: MSSQLSERVER
+            exp_annotations:
+              title: 'SQL Server cache misses'
+              summary: 'erp: SQL Server serves 85% of reads from memory'
+              description: 'The buffer cache hit ratio on MSSQLSERVER has been under 90% for 15 minutes; an OLTP server normally sits above 99%. Read with SQLServerPageLifeExpectancyLow - both say the buffer pool is too small for what is being asked of it.'
+              value: '85%'
+              threshold: '90%'
+
+  # The backup timestamp a host's backup job writes through its textfile
+  # collector: 'orders' last backed up at t=0 is stale 26h later (and fires
+  # after the rule's 30 minutes); 'billing', backed up at 25h, is not.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",server_state="active"}'
+        values: '1x1700'
+      - series: 'unidash_database_backup_timestamp_seconds{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",db_name="orders"}'
+        values: '0x1700'
+      - series: 'unidash_database_backup_timestamp_seconds{job="unidash",instance="10.0.0.5:9100",server_id="d1",server_name="dbhost",db_name="billing"}'
+        values: '90000x1700'
+    alert_rule_test:
+      - eval_time: 1570m
+        alertname: DatabaseBackupStale
+        exp_alerts: []
+      - eval_time: 1680m
+        alertname: DatabaseBackupStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              server_id: d1
+              server_name: dbhost
+              db_name: orders
+            exp_annotations:
+              title: 'Database backup stale'
+              summary: 'dbhost: the last backup of orders is 1d 4h 0m 0s old'
+              description: 'The backup job for orders on dbhost last reported success 1d 4h 0m 0s ago; a nightly backup should never be older than 26 hours. Check the backup job''s log on the host - the timestamp is written only when it succeeds.'
+              value: '1d 4h 0m 0s'
+              threshold: '26h'

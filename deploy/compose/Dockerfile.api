@@ -1,0 +1,165 @@
+# The UniDash API as a container - and, from the same image, the scheduler,
+# the backup, the restore drill and the restore.
+#
+# Build context is the repository root:
+#
+#   docker build -f deploy/compose/Dockerfile.api -t unidash-api .
+#
+# What is in the image: the backend package, the two agent scripts it serves
+# to self-updating agents, and the operational scripts (backup, restore
+# drill, restore rehearsal, restore, scheduler) so they run against the same
+# interpreter and the same dependencies as the service - the rehearsal even
+# starts the API itself from them. The PostgreSQL client
+# tools are installed for those scripts - pg_dump and pg_restore - not for
+# the API, which talks to the database through psycopg.
+#
+# Paths are the UNIDASH_* variables the service already reads; nothing in the
+# code knows it is in a container. /data is the JSON inventory and the mirrors,
+# /targets is the file_sd document Prometheus reads (shared with the prometheus
+# service in docker-compose.yml). Both are volumes; the image holds no state.
+#
+# Runs as an unprivileged user. Configuration comes from the environment -
+# structural values from docker-compose.yml, everything else from the settings
+# volume through the launcher (deploy/compose/with_settings.py) - and never from a file
+# somebody forgot to exclude from the build context.
+
+# python:3.13-slim, pinned by digest so a rebuild gets the same base unless
+# somebody chooses otherwise. To move it: docker buildx imagetools inspect
+# python:3.13-slim, and paste the new digest here.
+FROM python:3.13-slim@sha256:7c61056e61ac89e852de05f3dc6fa51a6dd2181797bceed46aa725dd7cb2cd3b
+
+# postgresql-client-18 from PostgreSQL's own repository, NOT Debian's
+# `postgresql-client`: that one is 17, and pg_dump refuses outright to dump a
+# newer server ("aborting because of server version mismatch") - so every
+# backup in this image failed until the first time the stack was actually run.
+# The major version must match the postgres image in docker-compose.yml;
+# raise them together.
+#
+# The repository's signing key is fetched over HTTPS and then CHECKED against
+# its published fingerprint before apt is told to trust it. HTTPS proves only
+# that the file came from www.postgresql.org; the fingerprint proves it is the
+# key PostgreSQL has published for years, so a compromised web server or a
+# replaced file fails the build instead of signing our database tools. gpg is
+# installed for that one check and removed again.
+ARG PG_MAJOR=18
+ARG PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+# bash with pipefail: the fingerprint check below is a pipeline, and without
+# pipefail a failing gpg would hand awk nothing and look like a mismatch at
+# best, or pass unnoticed at worst.
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# Package versions are not pinned: the base image is pinned by digest, and
+# Debian and PGDG remove superseded versions, so a pinned version breaks the
+# build on the day it is withdrawn - usually for a security fix.
+# The upgrade takes the base image's packages to Debian's current builds:
+# Trivy reports every fixed HIGH the image is behind on (libpcre2 and
+# openssl-provider-legacy in October 2026), and the base image is only
+# rebuilt now and then.
+# hadolint ignore=DL3008,DL3005
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && apt-get install -y --no-install-recommends ca-certificates curl gpg \
+ && install -d /usr/share/postgresql-common/pgdg \
+ && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+      https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+ && got=$(gpg --batch --show-keys --with-colons /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+          | awk -F: '$1 == "fpr" { print $10; exit }') \
+ && if [ "$got" != "$PGDG_FINGERPRINT" ]; then \
+      echo "PGDG signing key fingerprint is '$got', expected '$PGDG_FINGERPRINT' - refusing to trust it" >&2; \
+      exit 1; \
+    fi \
+ && . /etc/os-release \
+ && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+      > /etc/apt/sources.list.d/pgdg.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-client-${PG_MAJOR} \
+ && apt-get purge -y curl gpg && apt-get autoremove -y \
+ && rm -rf /var/lib/apt/lists/* /root/.gnupg \
+ && pg_dump --version | grep -q " ${PG_MAJOR}\." \
+ && useradd --system --uid 10001 --create-home --home-dir /srv unidash
+
+WORKDIR /srv
+
+# Which build this is. docker-compose.yml passes both from .env
+# (tools/release.py writes them); a bare `docker build` gets the defaults.
+# Declared late, so a new revision does not invalidate the apt layer above.
+ARG UNIDASH_VERSION=dev
+ARG UNIDASH_REVISION=unknown
+LABEL org.opencontainers.image.title="unidash-api" \
+      org.opencontainers.image.version="${UNIDASH_VERSION}" \
+      org.opencontainers.image.revision="${UNIDASH_REVISION}"
+
+# Dependencies first, so a code change does not re-install them. From the
+# lock file, with hashes: every package and its exact bytes are the ones that
+# were reviewed, and a changed file on the index fails the build rather than
+# landing in production. requirements.txt is the human-edited list the lock
+# is generated from (its header says how).
+#
+# pip itself goes once it has done that: nothing runs it in the container,
+# and it carries vendored copies of its own (certifi among them) that the
+# image scan holds against the image - GHSA-6q48-6c7w-9gw2 was pip's certifi.
+COPY backend/requirements.lock backend/requirements.lock
+RUN pip install --no-cache-dir --require-hashes --no-deps -r backend/requirements.lock  && pip uninstall --yes pip
+
+COPY backend/app backend/app
+# The host agent's installers and signed manifest (agent/build.sh, Jenkins's
+# Agent stage): what UniDash offers to agents asked to update. Empty but for
+# .keep when the agent has not been built - then no update is offered.
+COPY agent/dist /srv/agent-updates
+# Listed one by one, so a new script is a deliberate addition to the image.
+# ops_requests.py is what the scheduler and the control service share to
+# answer the admin panel's requests; either fails to start without it.
+COPY deploy/backup.py deploy/control.py deploy/ops_requests.py deploy/restore-drill.py deploy/restore-rehearsal.py deploy/restore.py deploy/scheduler.py deploy/
+# The settings tool and the launcher that loads settings into a service's
+# environment (docker-compose.yml, "SETTINGS").
+COPY deploy/compose/settings.py deploy/compose/with_settings.py deploy/compose/
+
+# /settings exists in the image, owned by the service user, so that Docker
+# copies that ownership into the `settings` volume the first time it is
+# mounted there - the settings tool can then write it without root.
+#
+# /prometheus and /alertmanager likewise, but owned by nobody (65534) as in
+# their own images: restore-history (docker-compose.yml) mounts those volumes
+# there and writes them as that user. On a new host its mount is the first
+# one, of an empty volume, and without these the volume would be root's and
+# the restore could not write its first file.
+RUN mkdir -p /data /targets /backups /ops /settings /prometheus /alertmanager \
+ && chown -R unidash:unidash /srv /data /targets /backups /ops /settings \
+ && chown 65534:65534 /prometheus /alertmanager \
+ && chmod 0775 /prometheus /alertmanager
+
+# By number, as created above: resolvable whatever /etc/passwd says.
+USER 10001
+
+# No UNIDASH_ENV_FILE / UNIDASH_DB_CREDENTIALS here any more. They used to be
+# pointed at files that do not exist, to stop the service reading a stray
+# secrets file - but each one set to a missing path was a startup warning on
+# every boot, which trains people to ignore startup warnings. Unset, the
+# service looks in its default places, which do not exist in this image
+# either, and says nothing.
+# UNIDASH_BUILD is what the API reports as its version (api/deps.py).
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    UNIDASH_BUILD="${UNIDASH_VERSION}" \
+    UNIDASH_REVISION="${UNIDASH_REVISION}" \
+    UNIDASH_DATA_DIR=/data \
+    UNIDASH_TARGETS_FILE=/targets/servers.json \
+    UNIDASH_BACKUP_DIR=/backups
+
+EXPOSE 8000
+
+# Standard library only: the slim image has no curl, and the API is the thing
+# being checked, so asking it is the honest probe. The scheduler service,
+# which runs this image without the API, replaces it (docker-compose.yml).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status == 200 else 1)"]
+
+# One worker, always (the inventory lock, the login
+# throttle and the signing key are per process). The proxy-headers flags are
+# added by docker-compose.yml, because the address they trust belongs to the
+# web service defined there.
+# Every command runs through the launcher, which loads the files named in
+# UNIDASH_SETTINGS (from the settings volume) and then execs the command.
+# Unset, it just runs the command.
+ENTRYPOINT ["python", "/srv/deploy/compose/with_settings.py"]
+CMD ["python", "-m", "uvicorn", "app.main:app", "--app-dir", "backend", \
+     "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

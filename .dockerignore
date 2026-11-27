@@ -1,0 +1,39 @@
+# What the two Dockerfiles must never see. The build context is the repository
+# root. Both Dockerfiles copy only the paths they name, but the whole context
+# is still sent to the builder, and one careless COPY would put it in a layer -
+# so this is what keeps a developer's secrets, state and 400MB of node_modules
+# out of reach entirely.
+#
+# The container stack no longer reads .env secrets, certs/ or
+# prometheus/secrets/ at all (they live in the `settings` volume), but a
+# developer's checkout still has them, so they stay excluded here, along
+# with any other .env.* (.env.smoke, .env.trial) that may hold secrets.
+.git
+node_modules
+.venv
+dist
+backups
+.cache
+# The old script agents (untracked) and the Go agent's source: neither is in
+# the API image. Its build is: agent/dist, the signed installers UniDash
+# offers to agents (Jenkins's Agent stage makes it; Dockerfile.api copies it).
+agents
+agent/*
+!agent/dist
+agent/dist/.bin
+agent/dist/.entries
+__pycache__
+*.py[cod]
+backend/data
+backend/test-reports
+backend/.env.local
+.env
+.env.*
+certs
+prometheus/secrets
+prometheus/targets/*.json
+.npm
+.idea
+.vscode
+*.md
+!README.md

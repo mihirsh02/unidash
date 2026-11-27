@@ -1,0 +1,53 @@
+# Local checks, run before a commit is made.
+#
+#   pip install pre-commit && pre-commit install
+#
+# The point of this file is the first hook. .gitignore already lists every
+# local secret - backend/.env.local, certs/, prometheus/secrets/ - and CI scans
+# for them as well, but both of those find a secret AFTER it is written down.
+# gitleaks runs on the staged diff, which is the last moment it can be stopped
+# for free rather than rotated.
+#
+# Everything else here is the same check CI runs, moved earlier so a red
+# pipeline is not how you learn about a missing import.
+
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=512"]
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: check-json
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      # A private key reaching the index is the one mistake here that cannot be
+      # undone by a later commit.
+      - id: detect-private-key
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.14.0
+    hooks:
+      - id: ruff
+        args: ["--fix"]
+        # The whole tree, as CI checks it: deploy/, tools/ and agents/ hold
+        # Python that runs against production too, and a hook limited to
+        # backend/ let them fail CI after a clean local commit.
+        # NOT ruff-format. It would restyle 42 of the 51 backend files, which
+        # is a change to make deliberately and review as one - see the note in
+        # Jenkinsfile.
+
+  - repo: local
+    hooks:
+      - id: eslint
+        name: eslint
+        entry: npx eslint
+        language: system
+        files: \.(js|jsx|mjs)$
+        pass_filenames: true

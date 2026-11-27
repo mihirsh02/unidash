@@ -1,0 +1,45 @@
+<!doctype html>
+<!-- data-scheme is the colour scheme (src/theme.css). This is the default;
+     main.jsx swaps in the one this browser chose before React draws. -->
+<html lang="en" data-scheme="graphite">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="UniDash — a Prometheus-backed dashboard for monitoring server fleet health: CPU, memory and disk load, uptime, scrape targets and alert rules at a glance."
+    />
+    <title>UniDash</title>
+    <!-- The first thing the app asks, asked by the parser. Nothing is drawn
+         until the session answers (App.jsx AuthGate decides between the
+         sign-in page and the dashboard), and the app could only ask once all
+         of its script had downloaded and run - a round trip queued behind
+         the whole bundle on every load. Started here it runs alongside the
+         download, and lib/auth.js fetchSession picks up this response rather
+         than sending its own. `crossorigin` (anonymous) is what makes it a
+         same-origin, cookie-carrying request like the app's fetch, which is
+         what lets the two match. Same URL as API_PATH + '/auth/session'. -->
+    <link rel="preload" href="/api/auth/session" as="fetch" crossorigin />
+  </head>
+  <body>
+    <!-- Font warm-up. UniDash draws with the system's own fonts, and the
+         first layout that meets each face loads it from disk: Segoe UI in
+         three weights, Cascadia Code in two, and a fallback for the one
+         glyph (the view picker's) neither has. Measured in a trace, that was
+         ~30ms of a 47ms layout just after the dashboard's first paint -
+         the page's longest task, and four times that on a throttled phone.
+         There is no preload for a local font, so this asks for each face
+         here, where the first layout happens while the scripts are still
+         downloading and the main thread has nothing else to do. Invisible
+         (laid out, so shaped and loaded, but never painted), hidden from
+         assistive tech, and outside #root so React never touches it.
+         index.css .font-probe. -->
+    <div class="font-probe" aria-hidden="true">
+      <span>Aa</span><span class="fp-500">Aa</span><span class="fp-600">Aa</span><span class="fp-700">Aa</span>
+      <span class="fp-mono">Aa</span><span class="fp-mono fp-600">Aa</span><span>&#9638;</span>
+    </div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

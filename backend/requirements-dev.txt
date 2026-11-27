@@ -1,0 +1,22 @@
+# Test and lint tooling, pinned.
+#
+# requirements.txt uses `>=` because the services are installed once and
+# upgraded deliberately. CI is the opposite case: a floating pin there means a
+# pipeline that was green on Monday fails on Tuesday for a reason nobody
+# changed, so everything the runner installs to CHECK the code is fixed.
+#
+# The suite is unittest, so the only test-time library is the one Starlette's
+# TestClient imports: httpx2 (Starlette 1.6 moved to it from httpx). Nothing
+# in requirements.txt brings it, so it is pinned here.
+
+httpx2==2.13.1
+
+ruff==0.16.9
+unittest-xml-reporting==4.0.0
+# Measures the suite, and holds the floor in backend:test. Not needed to
+# RUN the tests - `python -m unittest discover -s tests -t .` works with
+# requirements.txt plus httpx2.
+coverage==7.16.1
+# The IANA time-zone database for zoneinfo. Linux has it in /usr/share/zoneinfo;
+# Windows does not, and without it every test that names a zone fails.
+tzdata==2026.6

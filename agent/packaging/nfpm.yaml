@@ -1,0 +1,26 @@
+# Linux packages: deb, rpm, apk. Built by build.sh with ARCH, VERSION, BIN set.
+name: unidash-agent
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: none
+maintainer: Crimsoni <it@crimsoni.com>
+description: UniDash host agent - serves this machine's metrics to UniDash and keeps itself up to date.
+homepage: https://unidash.internal
+license: Proprietary
+contents:
+  - src: ${BIN}
+    dst: /usr/local/bin/unidash-agent
+    file_info:
+      mode: 0755
+  - dst: /etc/unidash
+    type: dir
+    file_info:
+      mode: 0700
+  - dst: /var/lib/unidash
+    type: dir
+    file_info:
+      mode: 0700
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh

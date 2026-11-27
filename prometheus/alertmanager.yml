@@ -1,0 +1,155 @@
+# ---------------------------------------------------------------------------
+# UniDash — Alertmanager configuration
+# ---------------------------------------------------------------------------
+# This is the half of alerting that survives a closed browser. Prometheus
+# evaluates alert.rules.yml continuously and hands anything firing to
+# Alertmanager, which groups it, suppresses the noise, and delivers it to Zoho Cliq
+# (mail is written but commented out, below).
+#
+# Run:
+#   alertmanager --config.file=prometheus/alertmanager.yml
+#
+# Secrets are read from files rather than written here, so this document can
+# stay in git. Alertmanager resolves these paths relative to THIS FILE, not to
+# its working directory - so they are bare `secrets/...` and the file must live
+# next to that directory:
+#   prometheus/secrets/smtp_password     the mailbox password
+#   prometheus/secrets/webhook_token     must equal UNIDASH_WEBHOOK_TOKEN
+# Both are gitignored. Alertmanager also accepts inline `smtp_auth_password:`
+# and `credentials:` if you would rather not manage files.
+# ---------------------------------------------------------------------------
+
+global:
+  # How long after the last "still firing" a silent alert is called resolved.
+  # Prometheus re-sends every evaluation_interval (30s), so 5m is many missed sends.
+  resolve_timeout: 5m
+
+  # Mail is commented out until there are real credentials to use: with
+  # smtp_auth_password_file pointing at a file that does not exist,
+  # Alertmanager refuses to start at all. Create
+  # prometheus/secrets/smtp_password, then uncomment this block and the
+  # email_configs in unidash-critical below.
+  # smtp_smarthost: 'smtp.zoho.com:587'
+  # smtp_from: 'unidash@example.com'
+  # smtp_auth_username: 'unidash@example.com'
+  # smtp_auth_password_file: 'secrets/smtp_password'
+  # smtp_require_tls: true
+
+route:
+  receiver: unidash-warning
+
+  # Group by the alert and the machine, not by the alert alone: "disk above 85%"
+  # on three servers is three problems with three owners, while the same alert
+  # firing for four volumes on one server is one thing to go and look at.
+  group_by: ['alertname', 'server_name']
+
+  # Wait for the rest of a burst before sending — a host going down takes its
+  # CPU, memory and service alerts with it a few seconds later.
+  group_wait: 30s
+  group_interval: 5m
+
+  # Don't re-send the same unresolved alert more often than this. Twelve hours
+  # is deliberately quiet: a warning nobody has acted on is not made more
+  # actionable by arriving hourly.
+  repeat_interval: 12h
+
+  routes:
+    # The Watchdog rule fires for ever, by design (alert.rules.yml). Here it is
+    # dropped, so it never reaches chat. It is deliberately not sent to an
+    # outside dead man's switch either: this deployment talks to no
+    # third-party service besides its own Cliq channel. Downtime of the whole
+    # stack is reported after the fact instead, by UniDashWasDown.
+    - matchers:
+        - alertname = Watchdog
+      receiver: 'null'
+      group_by: ['alertname']
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 5m
+
+    # Critical goes to chat, and repeats often enough to be noticed out of
+    # hours. (And to mail too, once the smtp_* block above is switched on.)
+    - matchers:
+        - severity = critical
+      receiver: unidash-critical
+      group_wait: 10s
+      repeat_interval: 1h
+
+    # Patching is scheduled work. It should be visible, but it has no business
+    # arriving twice a day forever.
+    - matchers:
+        - alertname =~ "WindowsUpdatesPending|WindowsCriticalUpdatePending"
+      receiver: unidash-patching
+      group_by: ['alertname']
+      repeat_interval: 72h
+
+receivers:
+  # Receives and discards: where the Watchdog heartbeat goes.
+  - name: 'null'
+
+  # Chat only. Cliq's incoming webhooks take a shape Alertmanager does not
+  # speak, so the payload goes to the UniDash backend, which formats it and
+  # forwards it (see backend/app/notify.py). That also keeps the Cliq URL —
+  # which is itself a credential — out of this file.
+  - name: unidash-warning
+    webhook_configs:
+      - &cliq
+        url: 'http://127.0.0.1:8000/api/notify/cliq'
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: 'secrets/webhook_token'
+
+  - name: unidash-critical
+    # Uncomment together with the smtp_* globals above.
+    # email_configs:
+    #   - to: 'ops@example.com'
+    #     send_resolved: true
+    #     headers:
+    #       Subject: '[UniDash] {{ .Status | toUpper }} {{ .CommonLabels.alertname }} on {{ .CommonLabels.server_name }}'
+    webhook_configs:
+      - *cliq
+
+  - name: unidash-patching
+    webhook_configs:
+      - <<: *cliq
+        send_resolved: false
+
+inhibit_rules:
+  # An unreachable server cannot report its CPU, disk or services, and any
+  # warning about them is a consequence of the outage rather than news. Mute
+  # them while ServerDown is firing for that server.
+  #
+  # By `server_id`, not `instance`. ServerDown folds a machine's addresses
+  # into one alert and carries no instance, and so do the CPU and memory
+  # rules, which read the recorded per-server series; Alertmanager counts
+  # two missing labels as equal, so matching on instance let ONE machine's
+  # ServerDown mute every other machine's CPU and memory alerts. Every fleet
+  # alert carries server_id.
+  - source_matchers:
+      - alertname = ServerDown
+    target_matchers:
+      - severity =~ "warning|critical"
+    equal: ['server_id']
+
+  # A critical about a resource makes the matching warning redundant.
+  - source_matchers:
+      - severity = critical
+    target_matchers:
+      - severity = warning
+    equal: ['alertname', 'instance']
+
+  # A WSL distribution cannot answer when the Windows machine it runs inside
+  # is off: its ServerDown is the same outage seen twice. Mute it while the
+  # host's fires. `host_server_id` is the host's id on both alerts - the
+  # host's own id on its targets, the same id on its guests' (store.py) - and
+  # an empty `platform` matcher means "not a guest", so a guest never mutes
+  # its host.
+  - source_matchers:
+      - alertname = ServerDown
+      - platform = ""
+    target_matchers:
+      - alertname = ServerDown
+      - platform = wsl
+    equal: ['host_server_id']

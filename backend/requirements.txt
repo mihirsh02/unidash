@@ -1,0 +1,36 @@
+# What the API needs, by hand: loose lower bounds, edited by people.
+#
+# NOT what gets installed. Dockerfile.api and CI install requirements.lock,
+# which pip-tools generates from this file with every transitive dependency
+# pinned to an exact version and a sha256 for each file - so a build installs
+# the bytes that were reviewed, and a package replaced on the index fails the
+# build instead of shipping. After editing this file, regenerate the lock in
+# the same image the API runs on (pip-tools is pinned with a pip it supports):
+#
+#   docker run --rm -v "$PWD/backend:/w" -w /w python:3.13-slim sh -c \
+#     'pip install -q "pip==25.2" pip-tools==7.5.1 && pip-compile --quiet \
+#      --generate-hashes --allow-unsafe --strip-extras \
+#      --output-file requirements.lock requirements.txt'
+#
+# and commit both files together. To take upstream fixes without editing
+# anything here, add --upgrade to that command.
+
+fastapi>=0.115
+uvicorn[standard]>=0.32
+pydantic>=2.9
+# Accounts, domains, settings and the audit log (app/db.py). The [binary]
+# extra ships libpq, so no PostgreSQL client install is needed on the host.
+# The API still starts without a database - it falls back to the JSON mirror
+# and runs read-only - so this is not import-time critical.
+psycopg[binary]>=3.2
+# The API's own metrics and health readings (app/observability.py). The
+# exposition format has enough corners - histogram buckets, escaping, the
+# _sum/_count pair - that hand-rolling it to save a dependency would be a
+# false economy on a product whose whole subject is Prometheus.
+prometheus-client>=0.20
+psutil>=5.9
+# Password hashing (app/auth.py). argon2id is memory-hard, which is the
+# property PBKDF2 lacks: an attacker with GPUs has to find 64 MiB per
+# candidate rather than a few hundred bytes. PBKDF2 hashes written by earlier
+# versions are still verified, and upgraded on the owner's next sign-in.
+argon2-cffi>=23.1

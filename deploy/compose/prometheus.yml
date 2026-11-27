@@ -1,0 +1,371 @@
+# CONTAINER COPY of prometheus/prometheus.yml - generated, do not edit by hand.
+#
+# Prometheus cannot read a hostname from the environment, and inside
+# docker-compose.yml its neighbours are reached by service name rather than
+# 127.0.0.1. So this is the canonical file with seven substitutions: the
+# Alertmanager, API, web, snmp-exporter and events addresses by service name, and
+# absolute paths for the rule file and the file_sd documents (all under
+# /etc/prometheus).
+# Nothing else differs, and backend/tests/test_compose_configs.py - which
+# lists the substitutions - fails if it ever does. To change a scrape, change
+# prometheus/prometheus.yml and make the same change here.
+#
+# ---------------------------------------------------------------------------
+# UniDash — Prometheus server configuration
+# ---------------------------------------------------------------------------
+# The server list is NOT written here. It lives in targets/servers.json, which
+# the UniDash backend rewrites whenever someone adds or removes a server in the
+# dashboard. Prometheus re-reads that file every `refresh_interval` (2s: it is
+# a local file, so polling it often is free) - no restart and no SIGHUP
+# needed, which is what makes the in-app "Add server" real.
+#
+# Run:
+#   prometheus --config.file=prometheus/prometheus.yml
+# ---------------------------------------------------------------------------
+
+global:
+  # Thirty seconds. It was ten, on the reasoning that a handful of machines
+  # cost nothing - but the cost lands on the *hosts*, not here: every scrape
+  # has windows_exporter walk each process and service on the machine, a
+  # quarter of a second of CPU on a laptop with 300 of each, and at 10s that
+  # was a steady 2-3% of a core per host feeding charts that read a 5-minute
+  # rate. Every rate window in src/metrics.js and alert.rules.yml is [5m] or
+  # longer - ten samples at this interval - so nothing the dashboard draws
+  # changes. What does: a host that stops answering is red in about two
+  # minutes (a missed scrape, then ServerDown's `for`) rather than one. The
+  # timeout is a third of the interval so a host that is merely slow cannot
+  # make the next scrape late.
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+  external_labels:
+    monitor: unidash
+
+rule_files:
+  - /etc/prometheus/alert.rules.yml
+
+# Where firing rules go. Without this block the rules in alert.rules.yml still
+# evaluate and are still visible in the dashboard's "Active alerts" panel, but
+# nobody is told about them - which is the whole point of evaluating them
+# server-side. Alertmanager owns grouping, silencing and delivery; see
+# alertmanager.yml.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  # Prometheus scraping itself — a useful "is the monitoring stack alive" target.
+  - job_name: prometheus
+    static_configs:
+      - targets: ['127.0.0.1:9090']
+        labels:
+          server_name: prometheus
+          os: internal
+
+  # ---- The monitoring stack itself -----------------------------------------
+  # Alertmanager and the UniDash API, so that the stack notices its own
+  # failures: PrometheusTargetMissing fires when either stops answering,
+  # AlertmanagerNotificationsFailing when delivery breaks, and the API's
+  # metrics carry the backup scheduler's outcome (BackupStale, BackupFailed).
+  # Without these, the one outage nobody is told about is the one that stops
+  # anybody being told anything.
+  - job_name: alertmanager
+    static_configs:
+      - targets: ['alertmanager:9093']
+        labels:
+          server_name: alertmanager
+          os: internal
+
+  # /api/metrics refuses anonymous callers that are not on loopback, so the
+  # scrape presents a bearer token. The path is relative to this file:
+  # prometheus/secrets/metrics_token beside the canonical copy; in the
+  # container, /etc/prometheus/secrets/metrics_token, which is the settings
+  # volume's prometheus/metrics_token. A missing file fails this one scrape,
+  # not Prometheus.
+  #
+  # honor_labels: the API publishes one family about OTHER machines,
+  # unidash_outside_watcher_seen_timestamp_seconds{server_id,server_name},
+  # and without this its server_name would be renamed exported_server_name
+  # in favour of this target's own "unidash-api". Nothing else the API
+  # publishes carries a label this target sets, so nothing else changes.
+  - job_name: unidash_api
+    honor_labels: true
+    metrics_path: /api/metrics
+    authorization:
+      type: Bearer
+      credentials_file: secrets/metrics_token
+    static_configs:
+      - targets: ['api:8000']
+        labels:
+          server_name: unidash-api
+          os: internal
+
+  # The web front (nginx): its status port, which answers /metrics with
+  # nothing but its own liveness and connection counts - see the port-8081
+  # server block in the nginx config. PrometheusTargetMissing covers it.
+  - job_name: unidash_web
+    static_configs:
+      - targets: ['web:8081']
+        labels:
+          server_name: unidash-web
+          os: internal
+
+  # ---- The fleet -----------------------------------------------------------
+  # One job for every monitored machine. The exporter port is baked into each
+  # target string by the backend (Linux 9100, Windows 9182), and the `os`
+  # label tells the dashboard which metric dialect to query: node_* for
+  # Linux, windows_* for Windows. Network devices are the exception - see
+  # unidash_snmp below.
+  - job_name: unidash
+    file_sd_configs:
+      # servers.json by name, not *.json: the database exporters' targets
+      # (databases.json, the unidash_db job below) live in the same
+      # directory, and read here they would be scraped as machines.
+      - files:
+          - /etc/prometheus/targets/servers.json
+        refresh_interval: 2s
+    relabel_configs:
+      # A network device runs no exporter: its target is its SNMP address
+      # (host:161), which unidash_snmp asks snmp-exporter about. Scraped here
+      # it would only ever read down.
+      - source_labels: [os]
+        regex: network
+        action: drop
+
+    # Per-process and per-service metrics are the bulk of this fleet's data -
+    # one series per process, per PID, per metric - and the dashboard reads
+    # exactly five of them: CPU time and working set for the Services panel,
+    # and the three service series behind "what should be running is not".
+    # Everything else windows_exporter publishes about a process is scraped,
+    # stored for the full retention, and never queried once.
+    #
+    # Dropped here rather than expired later: retention in Prometheus is a
+    # property of the whole database, not of a metric, so the only way to not
+    # pay for a series over time is to not ingest it.
+    #
+    # Adding a metric to a panel means removing it from this list first, or the
+    # query will return nothing on hosts scraped after this change.
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'windows_process_(handles|info|io_bytes_total|io_operations_total|page_faults_total|page_file_bytes|pool_bytes|priority_base|private_bytes|start_time_seconds_timestamp|threads|virtual_bytes|working_set_peak_bytes|working_set_private_bytes)'
+        action: drop
+      # windows_service_info carries display_name and the binary path; the panel
+      # falls back to the short name, which the state series already has.
+      - source_labels: [__name__]
+        regex: 'windows_service_info'
+        action: drop
+      # One series per service per STATE, and per START MODE: a Windows host
+      # with 300 services published 2,100 state series and 1,500 start-mode
+      # series - 70% of everything it sent - of which the dashboard reads
+      # the `running` state and the `auto` start mode (src/metrics/windows.js,
+      # ServiceNotRunning). The same for a Linux host's units: `failed` and
+      # `active` are read, three more states per unit are not. Dropping the
+      # rest is what keeps a 100-server fleet's month of history near 50 GB
+      # rather than 90 (OPERATIONS.md, "Sizing a fleet"). backend/tests/
+      # test_compose_configs.py checks that no query asks for a dropped one.
+      - source_labels: [__name__, state]
+        regex: 'windows_service_state;(stopped|start pending|stop pending|continue pending|pause pending|paused|unknown)'
+        action: drop
+      - source_labels: [__name__, start_mode]
+        regex: 'windows_service_start_mode;(boot|system|manual|disabled)'
+        action: drop
+      - source_labels: [__name__, state]
+        regex: 'node_systemd_unit_state;(activating|deactivating|inactive)'
+        action: drop
+      # Serial numbers are not monitoring data. node_dmi_info reports the
+      # machine's BIOS/board serials, node_disk_info and
+      # windows_logical_disk_info the drives', and the Windows machine-info
+      # script used to add the BIOS serial too. Dropped as labels on the way
+      # in, so they are never stored, queried or shown. (The machine serial
+      # is also the key an agent announces itself by - see agent.py - which
+      # is one more reason it stays out of the database.)
+      - regex: '(product_serial|board_serial|chassis_serial|serial|serial_number)'
+        action: labeldrop
+
+  # ---- Network devices -----------------------------------------------------
+  # A switch, a UPS or a sensor box runs nothing of ours; it answers SNMP.
+  # So its row is scraped through snmp-exporter: Prometheus asks
+  # snmp-exporter:9116/snmp?target=<device>&module=...&auth=unidash, and the
+  # exporter walks the device over UDP 161 and answers with the figures
+  # (deploy/compose/snmp.yml says which). Same inventory document as the
+  # fleet job, keeping only os="network" - the fleet job drops exactly those,
+  # so every row is scraped by one job.
+  #
+  # The target labels (server_id, server_name, server_state, os,
+  # device_type, host_server_id; a network row has no domain) come through
+  # as they are, and `instance` is the device's address:port like every
+  # other fleet target's - so ServerDown and unidash_active, which read `up`
+  # from both jobs, treat a device like any server. A device that does not
+  # answer makes the exporter fail the request, which is up == 0.
+  - job_name: unidash_snmp
+    metrics_path: /snmp
+    params:
+      # The modules, as ONE comma-separated value the exporter splits: the
+      # relabelling below replaces it per device type, and Prometheus puts a
+      # __param_module label into the first value of the list and keeps the
+      # rest - a three-item list here would come back with system and
+      # host_resources asked for twice, and every one of their series
+      # collected twice fails the whole scrape. This is what a device with
+      # no device_type label is asked (a targets document from before the
+      # label, until the API next writes it): every module in one request,
+      # walked concurrently; a device without HOST-RESOURCES-MIB answers the
+      # third with nothing.
+      module: ['if_mib,system,host_resources']
+      # The credentials, from snmp/auths.yml in the settings volume
+      # (deploy/compose/settings.py) - one for every device.
+      auth: [unidash]
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/servers.json
+        refresh_interval: 2s
+    relabel_configs:
+      - source_labels: [os]
+        regex: network
+        action: keep
+      # What to ask, by what the device is: `device_type`, from the inventory
+      # row (backend/app/store_targets.py). Every type reads IF-MIB and
+      # SNMPv2-MIB's system group; the rest are the modules in
+      # deploy/compose/snmp.yml that a device of the type may implement. A
+      # module the device does not implement costs one round trip and
+      # returns nothing, so each list carries every vendor this build
+      # knows for the type rather than asking anyone which box it is. The
+      # longest list (nine) is --snmp.module-concurrency in
+      # docker-compose.yml: all walked at once, a device that does not
+      # answer fails in the 6s one module takes, measured, where three at a
+      # time took 18s and ran past the scrape timeout. Keep the two in step.
+      - source_labels: [device_type]
+        regex: switch|router
+        target_label: __param_module
+        replacement: if_mib,system,host_resources,cisco_device,arista_sw,juniper,mikrotik,dell_network,dlink
+      - source_labels: [device_type]
+        regex: firewall
+        target_label: __param_module
+        replacement: if_mib,system,host_resources,paloalto_fw,sophos_xg,cisco_device,juniper
+      - source_labels: [device_type]
+        regex: wap
+        target_label: __param_module
+        replacement: if_mib,system,host_resources,ubiquiti_unifi,eap,cisco_wlc
+      # Management controllers: Cisco CIMC, Dell iDRAC, HPE iLO (hpe is the
+      # ProLiant's own MIBs, enterprise 232, which the iLO answers for).
+      - source_labels: [device_type]
+        regex: nic
+        target_label: __param_module
+        replacement: if_mib,system,host_resources,cisco_imc,dell,hpe
+      - source_labels: [device_type]
+        regex: nas
+        target_label: __param_module
+        replacement: if_mib,system,host_resources,synology,readynas
+      # A UPS, a PDU and a sensor box have no processors worth the name, so
+      # no host_resources. apcups is on all three: APC's one MIB covers its
+      # UPSs, its rack PDUs (rPDU2) and the environment probes of its
+      # management cards and monitoring units.
+      - source_labels: [device_type]
+        regex: ups
+        target_label: __param_module
+        replacement: if_mib,system,ups_mib,apcups,cyberpower,powercom
+      - source_labels: [device_type]
+        regex: pdu
+        target_label: __param_module
+        replacement: if_mib,system,raritan_pdu2,raritan_pdu2_digits,servertech_sentry3,servertech_sentry4,infrapower_pdu,liebert_pdu,apcups
+      - source_labels: [device_type]
+        regex: sensor
+        target_label: __param_module
+        replacement: if_mib,system,entity_sensor,akcp_sensorprobe,netbotz,apcups
+      - source_labels: [__address__]
+        target_label: instance
+      # The device as the exporter's target: the row's address, with its port
+      # only when that is not SNMP's own 161 (the exporter's default).
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        regex: '(.+):161'
+        target_label: __param_target
+        replacement: '${1}'
+      - target_label: __address__
+        replacement: 'snmp-exporter:9116'
+
+  # snmp-exporter's own /metrics: its process, and how long each module's
+  # walks take (snmp_collection_duration_seconds). PrometheusTargetMissing
+  # covers it like the rest of the stack; without this, the exporter being
+  # gone would read as every network device down at once.
+  - job_name: snmp_exporter
+    static_configs:
+      - targets: ['snmp-exporter:9116']
+        labels:
+          server_name: snmp-exporter
+          os: internal
+
+  # The events receiver: what the network devices said on their own, as SNMP
+  # traps and syslog (backend/app/events_receiver.py). Its /metrics counts
+  # what arrived, what was dropped and why, and each port's link changes
+  # (unidash_device_link_events_total), which NetworkPortFlapping reads - the
+  # flap a 30-second poll of ifOperStatus never sees.
+  #
+  # honor_labels, like unidash_api: those families are about the DEVICES and
+  # carry each one's server_id and server_name, which must not be renamed
+  # exported_server_name in favour of this target's own. The receiver's own
+  # families carry neither, and keep the labels below.
+  - job_name: unidash_events
+    honor_labels: true
+    static_configs:
+      - targets: ['events:9465']
+        labels:
+          server_name: unidash-events
+          os: internal
+
+  # Per-process groups (namedprocess_*) come from unidash-agent on the host's
+  # own port, in the fleet job above: there is no separate process-exporter.
+
+  # ---- Databases, from inside ----------------------------------------------
+  # unidash-agent serves each database listed on a machine at
+  # /metrics?module=db&name=<name> on the machine's own port, in the names
+  # postgres_exporter and mysqld_exporter used. The targets are the postgres
+  # and mysql entries of each row's `databases` list, written by the API to
+  # databases.json with the machine's own labels plus `engine` and `db_name`
+  # and the module and name as __param_ labels (backend/app/store_targets.py),
+  # so every rule joins them to their host on server_id like any other
+  # series. SQL Server has no target here: its figures are on the Windows
+  # agent's own page, in the fleet job's scrape.
+  #
+  # A job of its own, so the fleet's queries - scoped to job="unidash" - can
+  # never mistake a database page for a machine.
+  - job_name: unidash_db
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/databases.json
+        refresh_interval: 2s
+
+    # The same reasoning as the fleet job: what nothing reads is not stored.
+    #
+    # The per-table families are the expensive part - postgres_exporter's
+    # stat_user_tables and statio_user_tables collectors publish some twenty
+    # series per table, so a schema of 500 tables is 10,000 series per scrape,
+    # and nothing in the dashboard or the rules reads one of them.
+    # The agent does not publish them; this drops them should an exporter
+    # installed some other way be scraped here. The processlist's
+    # per-user and per-host counts go too: their labels are client accounts
+    # and addresses.
+    #
+    # The settings and variables are the other bulk: every server parameter,
+    # about 350 on Postgres and 600 on MySQL, each a series that changes only
+    # when someone edits the config. max_connections is the one read (the
+    # connections meter and DatabaseConnectionsNearLimit), and InnoDB's
+    # lock_deadlocks the one read of MySQL's innodb_metrics. RE2 has no
+    # negative lookahead, so those are marked first, the families dropped
+    # unless marked, and the mark taken off again.
+    #
+    # Adding a metric to the Database panel means checking this list first.
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'pg_settings_max_connections|mysql_global_variables_max_connections|mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total'
+        target_label: __unidash_keep
+        replacement: 'yes'
+      - source_labels: [__name__, __unidash_keep]
+        regex: '(pg_settings|mysql_global_variables|mysql_info_schema_innodb_metrics)_.+;'
+        action: drop
+      - source_labels: [__name__]
+        regex: '(pg_stat_user_tables|pg_statio_user_tables)_.+|mysql_info_schema_processlist_processes_by_(user|host)'
+        action: drop
+      - regex: '__unidash_keep'
+        action: labeldrop

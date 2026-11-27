@@ -1,0 +1,96 @@
+# Copy every verified backup to a network share as well as the local volume.
+#
+# The `backups` volume sits on the same disk as the database it protects, so
+# one dead disk takes both. This override bind-mounts a directory the HOST has
+# mounted from a file server - NFS or SMB, mounted however your hosts mount
+# things (an /etc/fstab line, a systemd .mount unit) - into the scheduler and
+# the ops services at /share, and tells deploy/backup.py to copy each run
+# there (UNIDASH_BACKUP_COPY_TO). The copy is verified from the share, and the
+# share is pruned by the same retention as the local volume (the newest
+# UNIDASH_BACKUP_KEEP runs, plus the newest of each recent week and month).
+#
+# Turn it on in .env - compose reads COMPOSE_FILE from there, so plain
+# `docker compose ...` picks the override up everywhere, including the ops
+# commands in OPERATIONS.md:
+#
+#   COMPOSE_FILE=docker-compose.yml:deploy/compose/backup-share.yml
+#   UNIDASH_BACKUP_SHARE=/mnt/unidash-backups
+#
+# The share must be writable by uid 10001, the user the API image runs as:
+# for NFS, that uid (or all_squash to one that can write); for SMB, mount
+# options along the lines of uid=10001,gid=10001,file_mode=0640,dir_mode=0750.
+#
+# WHERE THIS WORKS. It is a plain bind mount of a host path, so it works on any
+# Linux Docker host as it stands. On a physical host the natural "share" is a
+# second disk or a NAS mount; on an AWS server, a second EBS volume. Either way
+# mount it at, say, /mnt/unidash-backups (its own disk, so a broken root volume
+# does not take the copies with it). Getting copies off the host is then an
+# infrastructure step, not something this stack does (EBS snapshots on AWS,
+# the storage's own replication on a NAS), with no credentials in the stack
+# and no outbound connection from it. On Docker Desktop the host path must be one Docker Desktop shares into
+# its VM; a Windows SMB mapping (a drive letter) is not reliably visible there
+# and has not been proven to work.
+#
+# ENCRYPTION. Set UNIDASH_BACKUP_KEY (`settings rotate backup-key`) before
+# pointing this at anything shared: the settings in each run - every secret
+# the stack has - are then one encrypted archive rather than plain files.
+#
+# If the share is not mounted, or is read-only, the backup still keeps its
+# local copy but exits 3 with a message naming the problem, the scheduler
+# records it as a failed backup, and the BackupFailed alert fires. A share that
+# came unmounted in silence is the failure this is here to prevent.
+#
+# Once the share is mounted, mark it - one empty file, created once, on the
+# share itself:
+#
+#   touch /mnt/unidash-backups/.unidash-backup-share
+#
+# backup.py refuses a --copy-to directory without that file. When a share
+# drops, its mount point is still there, empty, writable and on the host's own
+# disk; without the marker a backup would "succeed" onto the very disk the
+# copy exists to survive. And the mount below does not create a missing host
+# path (create_host_path: false), so a mistyped UNIDASH_BACKUP_SHARE stops the
+# container from starting rather than inventing a directory.
+
+x-share-rw: &share-rw
+  type: bind
+  source: ${UNIDASH_BACKUP_SHARE:?set UNIDASH_BACKUP_SHARE in .env to the host path of the mounted share}
+  target: /share
+  bind:
+    create_host_path: false
+
+x-share-ro: &share-ro
+  <<: *share-rw
+  read_only: true
+
+services:
+  scheduler:
+    environment:
+      UNIDASH_BACKUP_COPY_TO: /share
+    volumes:
+      - *share-rw
+
+  backup:
+    environment:
+      UNIDASH_BACKUP_COPY_TO: /share
+    volumes:
+      - *share-rw
+
+  # Read-only for the others: `--backups /share` drills, rehearses or restores
+  # from the copy on the share, which is what you would do if the local disk
+  # were gone.
+  drill:
+    volumes:
+      - *share-ro
+
+  rehearsal:
+    volumes:
+      - *share-ro
+
+  restore:
+    volumes:
+      - *share-ro
+
+  restore-history:
+    volumes:
+      - *share-ro

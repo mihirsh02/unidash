@@ -1,0 +1,836 @@
+/* ---------------------------------------------------------------------------
+   UniDash — the theme: glass over a deep sky, in six colour schemes
+   ---------------------------------------------------------------------------
+   index.css holds the tokens every scheme shares - surfaces, text, status.
+   This sheet holds what a scheme changes - the sky, the glass's tint, the
+   accent - under `:root[data-scheme='<id>']`, which main.jsx sets on <html>
+   from the browser's choice (lib/colourScheme.js; chosen in the edit bar), and the
+   rules that paint the glass with them.
+
+   Those rules are written against `:root[data-scheme]`, (0,2,0), on purpose:
+   App.css and fleet.css paint the same elements at (0,1,0), and the glass has
+   to win outright rather than by sheet order.
+
+   Rules every scheme holds to: status hue is never the accent; the ring
+   gauges stay legible; text clears WCAG AA. Typefaces do not vary - the
+   production host sets `font-src 'self'`, so a web font would be blocked.
+   --------------------------------------------------------------------------- */
+
+/* --- Schemes -------------------------------------------------------------- */
+/* --accent leads; --accent-2 is its partner in a gradient; --accent-hi is
+   the accent lightened for icons and text on glass. --glass is a panel's
+   tint, --glass-solid the same where the blur is unavailable, --pop the flat
+   colour a floating sheet is painted in. */
+:root[data-scheme='aurora'] {
+  --accent: #a78bfa;
+  --accent-2: #22d3ee;
+  --accent-hi: #d4c6ff;
+  --on-accent: #140b2e;
+  --grad: linear-gradient(135deg, #8b5cf6, #6366f1);
+  --sky: #03040f;
+  --glass: rgba(6, 9, 28, 0.52);
+  --glass-solid: rgba(6, 9, 28, 0.92);
+  --pop: #0b0f2b;
+  --wash:
+    radial-gradient(900px 640px at 8% -10%, rgba(139, 92, 246, 0.42), transparent 60%),
+    radial-gradient(820px 600px at 98% 4%, rgba(34, 211, 238, 0.3), transparent 60%),
+    radial-gradient(760px 540px at 70% 110%, rgba(236, 72, 153, 0.2), transparent 60%),
+    radial-gradient(600px 420px at 20% 95%, rgba(59, 130, 246, 0.18), transparent 60%);
+}
+:root[data-scheme='glacier'] {
+  --accent: #38bdf8;
+  --accent-2: #5eead4;
+  --accent-hi: #bae6fd;
+  --on-accent: #04202e;
+  --grad: linear-gradient(135deg, #0ea5e9, #14b8a6);
+  --sky: #020910;
+  --glass: rgba(5, 18, 30, 0.52);
+  --glass-solid: rgba(5, 18, 30, 0.92);
+  --pop: #071a2a;
+  --wash:
+    radial-gradient(900px 640px at 0% -10%, rgba(14, 165, 233, 0.34), transparent 60%),
+    radial-gradient(800px 600px at 100% 10%, rgba(45, 212, 191, 0.22), transparent 60%),
+    radial-gradient(700px 500px at 60% 115%, rgba(99, 102, 241, 0.2), transparent 60%);
+}
+:root[data-scheme='ember'] {
+  --accent: #fb923c;
+  --accent-2: #f43f5e;
+  --accent-hi: #fed7aa;
+  --on-accent: #2a0d02;
+  --grad: linear-gradient(135deg, #f97316, #e11d48);
+  --sky: #0c0507;
+  --glass: rgba(26, 10, 12, 0.52);
+  --glass-solid: rgba(26, 10, 12, 0.92);
+  --pop: #24100f;
+  --wash:
+    radial-gradient(900px 640px at 5% -10%, rgba(249, 115, 22, 0.3), transparent 60%),
+    radial-gradient(800px 600px at 100% 0%, rgba(225, 29, 72, 0.26), transparent 60%),
+    radial-gradient(700px 500px at 60% 115%, rgba(168, 85, 247, 0.16), transparent 60%);
+}
+:root[data-scheme='jade'] {
+  --accent: #34d399;
+  --accent-2: #a3e635;
+  --accent-hi: #bbf7d0;
+  --on-accent: #022c1e;
+  --grad: linear-gradient(135deg, #10b981, #0d9488);
+  --sky: #020a07;
+  --glass: rgba(5, 22, 18, 0.52);
+  --glass-solid: rgba(5, 22, 18, 0.92);
+  --pop: #08201a;
+  --wash:
+    radial-gradient(900px 640px at 10% -10%, rgba(16, 185, 129, 0.3), transparent 60%),
+    radial-gradient(800px 600px at 100% 20%, rgba(13, 148, 136, 0.24), transparent 60%),
+    radial-gradient(700px 500px at 50% 115%, rgba(59, 130, 246, 0.14), transparent 60%);
+}
+:root[data-scheme='orchid'] {
+  --accent: #e879f9;
+  --accent-2: #f472b6;
+  --accent-hi: #f5d0fe;
+  --on-accent: #2a0631;
+  --grad: linear-gradient(135deg, #d946ef, #ec4899);
+  --sky: #09040d;
+  --glass: rgba(22, 8, 28, 0.52);
+  --glass-solid: rgba(22, 8, 28, 0.92);
+  --pop: #1e0b26;
+  --wash:
+    radial-gradient(900px 640px at 0% 0%, rgba(217, 70, 239, 0.32), transparent 60%),
+    radial-gradient(800px 600px at 100% -10%, rgba(99, 102, 241, 0.28), transparent 60%),
+    radial-gradient(700px 500px at 70% 115%, rgba(236, 72, 153, 0.2), transparent 60%);
+}
+/* The quiet one: no hue of its own, so the status colours are the only
+   colour on the page. */
+:root[data-scheme='graphite'] {
+  --accent: #cbd5e1;
+  --accent-2: #7dd3fc;
+  --accent-hi: #f1f5f9;
+  --on-accent: #0f172a;
+  --grad: linear-gradient(135deg, #64748b, #334155);
+  --sky: #060709;
+  --glass: rgba(18, 20, 26, 0.56);
+  --glass-solid: rgba(18, 20, 26, 0.94);
+  --pop: #14171d;
+  --wash:
+    radial-gradient(900px 640px at 10% -10%, rgba(148, 163, 184, 0.18), transparent 60%),
+    radial-gradient(800px 600px at 100% 0%, rgba(56, 189, 248, 0.1), transparent 60%);
+}
+:root[data-scheme] {
+  color-scheme: dark;
+}
+
+/* The sky: the scheme's deep base and its washes of colour. */
+:root[data-scheme] body {
+  background-color: var(--sky);
+  background-image: var(--wash);
+  background-attachment: fixed;
+}
+
+/* The sign-in page has its own backdrop; the sky shows through instead. */
+:root[data-scheme] .signin-page {
+  background: transparent;
+}
+
+/* Glass with a top sheen and a faint accent rim. The admin's containers get
+   the same treatment, so the whole site is one material.
+
+   Popovers are NOT on this list. A panel sits on the page background, so a
+   tint of it showing through is the effect; a popover sits on TOP of the page
+   and whatever it covers reads straight through the figures it is there to
+   show. They are pinned solid below.
+
+   @supports so a browser without backdrop-filter gets a near-solid panel
+   rather than the sky bleeding through a half-transparent one. */
+:root[data-scheme] .panel,
+:root[data-scheme] .topbar,
+:root[data-scheme] .modal,
+:root[data-scheme] .admin-nav,
+:root[data-scheme] .admin-body {
+  background-color: var(--glass-solid);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0) 42%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 0 0 1px color-mix(in srgb, var(--accent) 10%, transparent),
+    0 30px 70px -30px rgba(0, 0, 0, 0.9);
+}
+@supports (backdrop-filter: blur(1px)) {
+  :root[data-scheme] .panel,
+  :root[data-scheme] .topbar,
+  :root[data-scheme] .modal,
+  :root[data-scheme] .admin-nav,
+  :root[data-scheme] .admin-body {
+    background-color: var(--glass);
+    backdrop-filter: blur(30px) saturate(200%);
+  }
+}
+
+/* Floating sheets never let live figures read through: a translucent
+   --surface-2 would. The menus and pop-outs are frosted further down (heavy
+   blur, so what is behind turns to soft colour); the rest stay solid here.
+   `.ud-tools` is the per-panel toolbar pill that straddles a panel's top
+   edge; it was the "way too transparent" one (owner, 2026-10-05). */
+:root[data-scheme] .notif-pop,
+:root[data-scheme] .server-menu-pop,
+:root[data-scheme] .user-menu-list,
+:root[data-scheme] .partitions-pop,
+:root[data-scheme] .domain-picker-list,
+:root[data-scheme] .chart-tooltip,
+:root[data-scheme] .info-cloud,
+:root[data-scheme] .tour-card,
+:root[data-scheme] .actions-panel,
+:root[data-scheme] .ud-menu,
+:root[data-scheme] .ud-stack-views-menu,
+:root[data-scheme] .ud-tools {
+  /* The panels' material, made solid (the dropdown list got it first, and
+     these looked like a brighter block beside it - owner, 2026-10-06): the
+     glass colour as a flat dark base, the top sheen, the faint accent rim. */
+  background-color: var(--pop);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0) 45%);
+  backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent),
+    0 24px 60px -24px rgba(0, 0, 0, 0.9);
+}
+
+/* The hover hint (lib/tooltips.js): the info cloud, smaller, with no point,
+   and never in the pointer's way. */
+.ud-tip {
+  z-index: 300;
+  max-width: min(360px, calc(100vw - 16px));
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  pointer-events: none;
+}
+.ud-tip::before {
+  display: none;
+}
+
+/* A select's option list is a floating sheet too, but the BROWSER paints it,
+   not the page: the translucent --surface-2 the select wears is composited
+   over white there and comes out cream, with --text unreadable on it (every
+   dropdown on the site, 2026-10-06). The options take the sheet colour. */
+:root[data-scheme] select option,
+:root[data-scheme] select optgroup {
+  background: var(--pop);
+  color: var(--text);
+}
+
+/* Where the browser lets the page draw the picker (Chromium's customisable
+   select, `appearance: base-select`), the option list stops being the OS
+   list and becomes a top-layer sheet of the page's own: the same rounded,
+   bordered, lifted sheet as the menus above, options as padded rows with the
+   soft hover and the chosen one marked, and the select's arrow a quiet
+   chevron. A browser without it keeps the plain dark list above. */
+@supports (appearance: base-select) {
+  :root[data-scheme] select:not([multiple], [size]),
+  :root[data-scheme] select:not([multiple], [size])::picker(select) {
+    appearance: base-select;
+  }
+  /* The select's own face stays what the browser gave it before: the label
+     in weight, and the browser's stroked chevron rather than the small glyph
+     the customisable select puts there - drawn with two borders, so no
+     image is needed. The arrow is now a flex child, so the room the native
+     arrow was given in the padding goes to the arrow itself. */
+  :root[data-scheme] select {
+    display: inline-flex;
+    align-items: center;
+    font-weight: 600;
+  }
+  :root[data-scheme] .control select,
+  :root[data-scheme] .topbar .control select {
+    padding-right: 10px;
+  }
+  :root[data-scheme] select::picker-icon {
+    content: '';
+    box-sizing: border-box;
+    width: 8px;
+    height: 8px;
+    margin-left: 10px;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    align-self: center;
+    /* A rotated square's point hangs below its box's middle; lifted so the
+       V, not the box, is centred on the label. */
+    transform: translateY(-2px) rotate(45deg);
+    flex: none;
+  }
+  :root[data-scheme] select:open::picker-icon {
+    transform: translateY(2px) rotate(225deg);
+  }
+  /* The panels' material, made solid: their dark base as a flat colour
+     (the glass colour over the sky, no blur - a list over live figures must
+     not let them through), the same top sheen and the faint accent rim. The
+     flat --pop navy the menus wear read as a brighter block against the
+     glass around it (owner, 2026-10-06). */
+  :root[data-scheme] select::picker(select) {
+    margin-top: 4px;
+    padding: 3px;
+    min-width: anchor-size(width);
+    background-color: var(--pop);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0) 45%);
+    backdrop-filter: none;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: var(--radius-sm);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
+      0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent),
+      0 24px 60px -24px rgba(0, 0, 0, 0.9);
+    color: var(--text);
+  }
+  /* Rows as compact as the OS list was - a select's options are short
+     labels, not menu entries - and the chosen one marked by its ground and
+     weight. No tick: on a list as narrow as "15s" a tick pushed to the far
+     edge left each row mostly empty (owner, 2026-10-06). */
+  :root[data-scheme] select option {
+    padding: 4px 10px;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.4;
+    color: var(--text-dim);
+    cursor: pointer;
+  }
+  :root[data-scheme] select option:hover,
+  :root[data-scheme] select option:focus-visible {
+    background: var(--surface-hover);
+    color: var(--text);
+    outline: none;
+  }
+  :root[data-scheme] select option:checked {
+    background: var(--surface-2);
+    color: var(--text);
+    font-weight: 500;
+  }
+  :root[data-scheme] select option::checkmark {
+    display: none;
+  }
+  :root[data-scheme] select optgroup {
+    background: transparent;
+  }
+}
+
+/* Cards: the --card token is translucent white; this adds the sheen and the
+   hairline. background-image only, so .server-card:hover's shorthand still
+   lightens the colour underneath. The stat cards and a separated chart's
+   facets are the same card; a stat card's state is its badge, not a stripe. */
+:root[data-scheme] .server-card,
+:root[data-scheme] .stat-card,
+:root[data-scheme] .ud-facet {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0) 45%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.09),
+    0 12px 30px -16px rgba(0, 0, 0, 0.8);
+}
+/* A stat card past a threshold: its badge's colour as a faint rim. */
+:root[data-scheme] .stat-card.stat-warn {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    inset 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent),
+    0 12px 30px -16px rgba(0, 0, 0, 0.8);
+}
+:root[data-scheme] .stat-card.stat-crit {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    inset 0 0 0 1px color-mix(in srgb, var(--crit) 40%, transparent),
+    0 12px 30px -16px rgba(0, 0, 0, 0.8);
+}
+
+/* Charts: the grid steps back to a faint dashed hairline so the series lead,
+   and the labels come up a step (--text-dim) so they read on glass. The
+   separated-series window is a solid sheet like the menus: a translucent one
+   let the page's own charts read through it. */
+:root[data-scheme] .chart-gridline {
+  stroke: rgba(255, 255, 255, 0.08);
+  stroke-dasharray: 2 4;
+}
+:root[data-scheme] .chart-axis {
+  fill: var(--text-dim);
+}
+:root[data-scheme] .chart-hover-line,
+:root[data-scheme] .ud-facet-hover-line {
+  stroke: color-mix(in srgb, var(--accent-hi) 60%, transparent);
+}
+:root[data-scheme] .ud-chart-window {
+  background-color: var(--pop);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0) 45%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent),
+    0 24px 60px -24px rgba(0, 0, 0, 0.9);
+}
+:root[data-scheme] .ud-chart-head {
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+/* A down card keeps its red: crit-bg layered under the sheen. */
+:root[data-scheme] .server-card.card-down {
+  background-color: var(--glass);
+  background-image:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0) 45%),
+    linear-gradient(var(--crit-bg), var(--crit-bg));
+}
+
+/* The primary button wears the scheme's gradient. */
+:root[data-scheme] .primary-btn {
+  background: var(--grad);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    0 6px 16px rgba(0, 0, 0, 0.35);
+}
+/* Create code (EnrolmentCodesDialog.jsx) and the options ball are drawn as
+   the dock's tile for the page on screen - the same gradient, white text,
+   its softer edge. */
+:root[data-scheme] .actions-ball:not(.is-open) {
+  background: var(--grad);
+}
+:root[data-scheme] .actions-ball:not(.is-open),
+:root[data-scheme] .primary-btn.enrol-create:not(:disabled) {
+  border: 1px solid transparent;
+  color: #fff;
+  box-shadow:
+    0 4px 12px -6px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+/* --- The top bar: a floating glass card ------------------------------------
+   Held off the page's edges and rounded, so it reads as a sheet over the
+   board, with a short light that travels round its rim. Header.jsx publishes
+   its height plus this offset as --topbar-height, so whatever sticks under it
+   (the edit bar, the audit log's header) clears it. */
+:root[data-scheme] .topbar {
+  top: 12px;
+  margin: 12px var(--page-x) 0;
+  border-radius: 22px;
+  isolation: isolate;
+}
+:root[data-scheme] .topbar-row--filters {
+  background: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+@property --ud-beam {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+:root[data-scheme] .topbar::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: conic-gradient(from var(--ud-beam), transparent 0 80%, var(--accent) 88%, var(--accent-2) 94%, transparent 100%);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0.45;
+  animation: ud-beam 7s linear infinite;
+}
+@keyframes ud-beam {
+  to {
+    --ud-beam: 360deg;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root[data-scheme] .topbar::after {
+    animation: none;
+  }
+}
+/* The stale-data line: amber glass rather than a strip across the bar. */
+:root[data-scheme] .stale-banner {
+  margin: 0 10px 10px;
+  padding: 8px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(251, 191, 36, 0.22);
+  background: rgba(251, 191, 36, 0.07);
+  color: #fde68a;
+}
+
+/* --- The page footer (PageFooter.jsx) -------------------------------------- */
+/* The main column is at least the window's height and the footer takes the
+   slack above it, so a short page (an empty fleet, a tab with one row) still
+   has its footer on the bottom edge rather than halfway up. */
+.main {
+  min-height: 100vh;
+}
+/* On a long page there is no slack, so the gap above the footer is kept by
+   whatever comes before it. */
+.main > :has(+ .page-footer) {
+  margin-bottom: var(--gap);
+}
+.page-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin: auto var(--page-x) var(--gap);
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--text-faint);
+  font-size: 12px;
+  opacity: 0.75;
+  transition: opacity 0.2s;
+}
+.page-footer:hover,
+.page-footer:focus-within {
+  opacity: 1;
+}
+.page-footer-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.page-footer-credits {
+  margin-left: auto;
+}
+.page-footer-credits .credit-version {
+  margin-left: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.page-footer-sep {
+  margin: 0 8px;
+  opacity: 0.5;
+}
+/* Edit layout is a dock tile (App.css); while editing it is lit like the
+   page on screen. */
+.dock .ud-edit-layout.is-editing {
+  color: #fff;
+  background: var(--grad);
+  border-color: transparent;
+}
+
+/* --- The edit bar's colour swatches (EditBar.jsx Colours) ------------------ */
+.ud-editbar-colours {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 6px 3px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+}
+.ud-editbar-colours-label {
+  margin-right: 2px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.ud-swatch {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  background: var(--swatch);
+  cursor: pointer;
+  transition: transform 0.15s;
+}
+.ud-swatch:hover {
+  transform: scale(1.15);
+}
+.ud-swatch.is-on {
+  border-color: #fff;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+/* The edit bar is solid - it covers live panels - and lit in the scheme. */
+:root[data-scheme] .ud-editbar {
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--accent) 18%, transparent), transparent 60%),
+    var(--pop);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.15);
+}
+
+/* A phone has no width to spare for the bar's float: closer to the edges. */
+@media (max-width: 560px) {
+  :root[data-scheme] .topbar {
+    top: 8px;
+    margin: 8px 8px 0;
+    border-radius: 18px;
+  }
+  .page-footer {
+    margin-inline: 8px;
+  }
+  /* The range and refresh selects show their value alone: the chevron is
+     the slack a 390px row does not have. */
+  :root[data-scheme] .topbar-row--session .control select {
+    padding: 4px 8px;
+  }
+  :root[data-scheme] .topbar-row--session .control select::picker-icon {
+    display: none;
+  }
+  /* Range, refresh interval and refresh now read as one rounded group with
+     hairlines between, rather than three loose pills of different shapes. */
+  :root[data-scheme] .topbar-row--session .control select,
+  :root[data-scheme] .topbar-row--session .control + .icon-btn,
+  :root[data-scheme] .topbar-row--session .notif-bell {
+    height: 36px;
+    border: 1px solid var(--border);
+    border-radius: 0;
+    background: rgba(255, 255, 255, 0.05);
+    box-shadow: none;
+  }
+  :root[data-scheme] .topbar-row--session .control + .control,
+  :root[data-scheme] .topbar-row--session .control + .icon-btn {
+    margin-left: -7px;
+  }
+  :root[data-scheme] .topbar-row--session .control + .control select,
+  :root[data-scheme] .topbar-row--session .control + .icon-btn {
+    border-left-color: rgba(255, 255, 255, 0.08);
+  }
+  /* Servers | Network as icons alone: the words stay for screen readers and
+     in each button's title, and the time controls get the width. */
+  :root[data-scheme] .topbar-row--session .side-switch-opt > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  :root[data-scheme] .topbar-row--session .side-switch-opt {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 30px;
+    padding: 0;
+  }
+  /* One icon size and one height across the row. */
+  :root[data-scheme] .topbar-row--session svg {
+    width: 18px;
+    height: 18px;
+  }
+  :root[data-scheme] .topbar-row--session .user-menu-button {
+    padding: 0;
+  }
+  :root[data-scheme] .topbar-row--session .user-avatar {
+    width: 36px;
+    height: 36px;
+    font-size: 14px;
+  }
+  :root[data-scheme] .topbar-row--session .control {
+    flex: none;
+  }
+  /* Equal cells, the value centred in each with room either side. */
+  :root[data-scheme] .topbar-row--session .control select {
+    min-width: 46px;
+    padding: 0 12px;
+    justify-content: center;
+    text-align: center;
+    text-align-last: center;
+  }
+  :root[data-scheme] .topbar-row--session .notif-bell {
+    width: 36px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.05);
+  }
+  :root[data-scheme] .topbar-row--session .control:not(.control + .control) select {
+    border-radius: 12px 0 0 12px;
+  }
+  :root[data-scheme] .topbar-row--session .control + .icon-btn {
+    width: 40px;
+    border-radius: 0 12px 12px 0;
+  }
+
+  /* A panel's heading wraps whole pieces onto the next line - the tabs, the
+     counts - rather than squeezing each into a column of single words. */
+  .panel-head {
+    flex-wrap: wrap;
+  }
+  .panel-title,
+  .panel-stats,
+  .panel-stats > * {
+    white-space: nowrap;
+  }
+}
+
+/* --- The account menu --------------------------------------------------------
+   The same family as the dock: a sheet with the scheme's rim, rows that take
+   the accent under the pointer, and the role as a chip rather than a line. */
+:root[data-scheme] .user-avatar {
+  background: var(--grad);
+  color: #fff;
+}
+:root[data-scheme] .user-menu-button:hover,
+:root[data-scheme] .user-menu-button.open {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+:root[data-scheme] .user-menu-list {
+  min-width: 0;
+  width: max-content;
+  gap: 2px;
+  padding: 8px;
+  border-radius: 18px;
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--accent) 14%, transparent), transparent 60%),
+    var(--pop);
+}
+:root[data-scheme] .user-menu-role {
+  align-self: flex-start;
+  margin: 2px 4px 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent-hi);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+:root[data-scheme] .user-menu-item {
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 13px;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+:root[data-scheme] .user-menu-item:hover,
+:root[data-scheme] .user-menu-item:focus-visible {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  color: #fff;
+  outline: none;
+}
+:root[data-scheme] .user-menu-item--danger {
+  margin-top: 4px;
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+:root[data-scheme] .user-menu-item--danger:hover {
+  background: var(--crit-bg);
+  border-color: color-mix(in srgb, var(--crit) 35%, transparent);
+  color: var(--crit);
+}
+
+/* --- Dialogs and the tour ---------------------------------------------------
+   Change password, Switch account and the rest: the scheme's rim and glow,
+   a softer backdrop, fields that light in the accent when they take focus. */
+:root[data-scheme] .modal-backdrop {
+  background: rgba(2, 3, 10, 0.62);
+  backdrop-filter: blur(6px);
+}
+:root[data-scheme] .modal,
+:root[data-scheme] .tour-card {
+  border-radius: 22px;
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 30px 70px -30px rgba(0, 0, 0, 0.9);
+}
+:root[data-scheme] .modal-head {
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+:root[data-scheme] .modal-head h2 {
+  font-size: 16px;
+}
+:root[data-scheme] .modal-body {
+  padding: 16px 18px 18px;
+}
+:root[data-scheme] .modal input:not([type='checkbox'], [type='radio']):focus,
+:root[data-scheme] .modal select:focus {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  outline: none;
+}
+
+/* --- The admin panel ---------------------------------------------------------
+   Its menu reads like the dock: the page on screen filled with the scheme's
+   gradient, the rest taking the accent under the pointer. */
+:root[data-scheme] .admin-nav {
+  padding: 12px;
+  border-radius: 20px;
+}
+:root[data-scheme] .admin-nav-item {
+  padding: 9px 12px;
+  border-radius: 12px;
+  transition:
+    background 0.15s,
+    color 0.15s;
+}
+:root[data-scheme] .admin-nav-item:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: #fff;
+}
+:root[data-scheme] .admin-nav-item[aria-current='page'] {
+  background: var(--grad);
+  color: #fff;
+  box-shadow:
+    0 4px 12px -6px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+:root[data-scheme] .admin-nav-back {
+  border-radius: 0;
+}
+:root[data-scheme] .admin-body {
+  border-radius: 20px;
+}
+
+/* On a phone the dock runs along the bottom, so the options ball sits above
+   it rather than behind it. */
+@media (max-width: 700px) {
+  :root[data-scheme] .actions-dock {
+    --dock-y: calc(76px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* --- Floating sheets as frosted glass ---------------------------------------
+   Menus, pop-outs, the dock's rollup and its tooltips: the scheme's dark
+   glass, nearly opaque and blurred hard, so only a hint of colour comes
+   through and never a legible figure, a bright hairline edge, and full-strength text
+   so the rows read at a glance. No coloured glow round any of them. */
+:root[data-scheme] .notif-pop,
+:root[data-scheme] .server-menu-pop,
+:root[data-scheme] .user-menu-list,
+:root[data-scheme] .partitions-pop,
+:root[data-scheme] .domain-picker-list,
+:root[data-scheme] .ud-menu,
+:root[data-scheme] .ud-stack-views-menu,
+:root[data-scheme] .dock-flyout,
+:root[data-scheme] .dock-tip {
+  background-color: color-mix(in srgb, var(--pop) 93%, transparent);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.015) 40%, transparent);
+  backdrop-filter: blur(32px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 18px 40px -18px rgba(0, 0, 0, 0.85);
+}
+:root[data-scheme] .user-menu-item,
+:root[data-scheme] .dock-flyout .status-row {
+  color: var(--text);
+}
+
+/* --- Buttons that cannot be pressed yet ---------------------------------------
+   Readable, and plainly not live: full-strength quiet text on a flat ground
+   with a dashed edge, instead of the whole button faded to near-invisible.
+   The words say what the button will do once it can. */
+:root[data-scheme] :is(.primary-btn, .ghost-btn, .icon-btn):disabled {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.04);
+  background-image: none;
+  border: 1px dashed rgba(255, 255, 255, 0.24);
+  color: var(--text-faint);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+/* The account menu: as wide as its longest row, and a step more solid than
+   the other sheets - it opens over the busiest corner of the page. */
+:root[data-scheme] .user-menu-list {
+  background-color: color-mix(in srgb, var(--pop) 98%, transparent);
+}

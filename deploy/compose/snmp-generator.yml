@@ -1,0 +1,94 @@
+# ---------------------------------------------------------------------------
+# snmp_exporter GENERATOR INPUT for deploy/compose/snmp.yml - kept for the
+# record, read by nothing in the stack.
+# ---------------------------------------------------------------------------
+# snmp.yml is what the exporter loads: numeric OIDs, one entry per metric.
+# This is the same three modules written the way a person writes them, by
+# MIB object name, and it is what to edit when the list changes. The
+# generator turns it back into snmp.yml; it needs the MIB files, which is why
+# it is not part of the build:
+#
+#   git clone -b v0.30.1 https://github.com/prometheus/snmp_exporter
+#   cd snmp_exporter/generator && make mibs && go build
+#   MIBDIRS=mibs ./generator generate -g <this file> -o /tmp/snmp.yml
+#
+# then keep snmp.yml's header comment and auths block and replace these
+# three modules with the output. Only these three: the vendor modules after
+# them in snmp.yml are the exporter's shipped ones copied verbatim, and the
+# four hand-written ones at the end name their MIBs beside them - neither
+# comes from this file. Match the generator's version to the exporter's
+# (the pinned image in docker-compose.yml): a newer generator can write
+# fields an older exporter refuses.
+#
+# The lookups turn an interface's index into the names a person knows it by,
+# as labels on every series; the overrides stop those names being published
+# a second time as series of their own. ifType becomes ifType_info with the
+# type's name as a label, which is what the rules' "not a loopback or a VLAN"
+# filter matches on.
+# ---------------------------------------------------------------------------
+
+# Only for the generator's own check that a module can be walked; the
+# credentials the stack uses are in snmp.yml and the settings volume.
+auths:
+  public_v2:
+    version: 2
+
+modules:
+  if_mib:
+    walk:
+      - ifType
+      - ifAdminStatus
+      - ifOperStatus
+      - ifHighSpeed
+      - ifHCInOctets
+      - ifHCOutOctets
+      - ifInErrors
+      - ifOutErrors
+      - ifInDiscards
+      - ifOutDiscards
+    lookups:
+      - source_indexes: [ifIndex]
+        lookup: ifAlias
+      - source_indexes: [ifIndex]
+        # 1.3.6.1.2.1.2.2.1.2 is ifDescr: named by OID because several MIBs
+        # define an object called ifDescr.
+        lookup: 1.3.6.1.2.1.2.2.1.2
+      - source_indexes: [ifIndex]
+        lookup: ifName
+    overrides:
+      ifAlias:
+        ignore: true
+      ifDescr:
+        ignore: true
+      ifName:
+        ignore: true
+      ifType:
+        type: EnumAsInfo
+    retries: 2
+    timeout: 2s
+
+  system:
+    walk:
+      - sysDescr
+      - sysUpTime
+      - sysName
+    retries: 2
+    timeout: 2s
+
+  host_resources:
+    walk:
+      - hrProcessorLoad
+      - hrStorageAllocationUnits
+      - hrStorageSize
+      - hrStorageUsed
+    lookups:
+      - source_indexes: [hrDeviceIndex]
+        lookup: hrDeviceDescr
+      - source_indexes: [hrDeviceIndex]
+        lookup: hrDeviceType
+      - source_indexes: [hrStorageIndex]
+        lookup: hrStorageDescr
+      - source_indexes: [hrStorageIndex]
+        lookup: hrStorageType
+    retries: 2
+    timeout: 2s

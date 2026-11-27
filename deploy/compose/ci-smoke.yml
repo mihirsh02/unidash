@@ -1,0 +1,53 @@
+# Overrides docker-compose.yml for the smoke test (deploy/compose/smoke.sh),
+# used by CI's `images:smoke` job and runnable on any Docker host.
+#
+# The base stack already needs nothing from the host - configuration is baked
+# into the images and every setting and secret lives in the `settings` volume.
+# That is also what makes it run under Docker-in-Docker, where the daemon
+# cannot see the job's checkout. So this changes only what must differ for a
+# test run beside a real stack:
+#
+# 1. Its own subnet and web address, so a smoke run on a host that already runs
+#    the real stack does not collide with it (the real stack pins
+#    172.28.0.0/24), and the API's trusted-proxy address to match.
+# 2. The name the site answers as, smoke.test, resolved to web inside the api
+#    container so the probe can reach it (smoke.sh does the same for curl).
+# 3. No host ports for the events receiver. The real stack on the same host
+#    holds UDP 162 and 514, and a second bind of either fails the whole `up`;
+#    the smoke run only needs the receiver healthy, which `--wait` checks.
+#    (web's ports are moved by smoke.sh's env file instead: it probes them.)
+#
+# What the web front answers as and who may reach it are settings, not
+# overrides: smoke.sh writes them into the smoke stack's own settings volume
+# with `settings set`, exactly as an operator would.
+
+services:
+  api:
+    command:
+      ["python", "-m", "uvicorn", "app.main:app", "--app-dir", "backend",
+       "--host", "0.0.0.0", "--port", "8000", "--workers", "1",
+       "--proxy-headers", "--forwarded-allow-ips", "172.29.0.10"]
+    extra_hosts:
+      - "smoke.test:172.29.0.10"
+
+  web:
+    networks:
+      unidash:
+        ipv4_address: 172.29.0.10
+
+  # 3. above.
+  events:
+    ports: !reset []
+
+networks:
+  unidash:
+    ipam:
+      config: !override
+        - subnet: 172.29.0.0/24
+  # The one-off network too: the real stack pins 172.28.1.0/24 for it, and two
+  # networks on one subnet cannot both exist, so a smoke run on the production
+  # host failed as soon as the real stack had created its own.
+  default:
+    ipam:
+      config: !override
+        - subnet: 172.29.1.0/24

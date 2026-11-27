@@ -1,0 +1,253 @@
+/* ---------------------------------------------------------------------------
+   UniDash — design tokens and base reset
+   ---------------------------------------------------------------------------
+   One look: glass over a deep sky. Surfaces are translucent white, each a
+   step lighter than the one under it, so every nested surface is glass on
+   glass. The colour scheme (theme.css, chosen in the edit bar) tints the sky,
+   the glass and the accent; nothing here changes with it.
+
+   The status hues are fixed: green is fine, amber is a warning, red is a
+   fault, in every scheme. Text clears WCAG AA on every surface it sits on, and
+   marks clear 3:1.
+   --------------------------------------------------------------------------- */
+
+:root {
+  /* The "well": inputs, code, sunken grounds. Translucent dark, so it reads
+     as a dip in the glass. The page itself is painted by theme.css. */
+  --bg: rgba(4, 6, 22, 0.45);
+  --surface: rgba(255, 255, 255, 0.06);
+  --surface-2: rgba(255, 255, 255, 0.1);
+  --surface-hover: rgba(255, 255, 255, 0.15);
+  --border: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.24);
+
+  /* Server cards, and the track a ring or bar is drawn on inside one. */
+  --card: rgba(255, 255, 255, 0.07);
+  --card-hover: rgba(255, 255, 255, 0.11);
+  --card-track: rgba(255, 255, 255, 0.16);
+
+  --text: #eef1ff;
+  --text-dim: #c3cbef;
+  --text-faint: #a0abd6;
+
+  /* Status - shared by stat cards, alert rows and target rows. */
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --crit: #fb7185;
+  --info: #7dd3fc;
+  --ok-bg: rgba(74, 222, 128, 0.18);
+  --warn-bg: rgba(251, 191, 36, 0.18);
+  --crit-bg: rgba(251, 113, 133, 0.18);
+  --info-bg: rgba(125, 211, 252, 0.18);
+
+  /* The colour a ring, bar or status dot is drawn in, as opposed to status
+     text. WCAG asks 4.5:1 of text but 3:1 of a mark; here both grades meet,
+     so they are the same colour. */
+  --ok-mark: #4ade80;
+  --warn-mark: #fbbf24;
+  --crit-mark: #fb7185;
+  --info-mark: #7dd3fc;
+  /* No glow: the colour stays inside the shape. A zero-size shadow rather
+     than `none`, because `.dot-up` lists this token after its own ring, and
+     `0 0 0 3px x, none` is not a valid box-shadow. */
+  --glow-ok: 0 0 0 0 transparent;
+  --glow-warn: 0 0 0 0 transparent;
+  --glow-crit: 0 0 0 0 transparent;
+  --glow-info: 0 0 0 0 transparent;
+  --glow-card-crit: 0 0 0 0 transparent;
+
+  /* Opaque counterparts of the tints, for small status text inside an
+     already-tinted container, so its contrast does not depend on what is
+     behind it. */
+  --ok-chip: #08301f;
+  --warn-chip: #2e2408;
+  --crit-chip: #35121d;
+  --neutral-chip: #1d2848;
+  --info-chip: #0a2836;
+
+  /* What a machine runs: identity, not status, so off the status ramp. */
+  --os-windows: #7dd3fc;
+  --os-linux: #fcd34d;
+  --os-network: #c4b5fd;
+  --os-vm: #f9a8d4;
+  --os-cloud: #a5b4fc;
+
+  /* An icon's hue names its subject, never its state: no green, no red. */
+  --icon-servers: #93c5fd;
+  --icon-services: #a5b4fc;
+  --icon-updates: #67e8f9;
+  --icon-temps: #fdba74;
+  --icon-specs: #d8b4fe;
+  --icon-alerts: #fcd34d;
+  --icon-targets: #5eead4;
+  --icon-query: #f0abfc;
+  --icon-neutral: #aab4dc;
+
+  --elevate: 0 1px 2px rgba(0, 0, 0, 0.3), 0 16px 40px -22px rgba(0, 0, 0, 0.8);
+  --shadow: rgba(3, 6, 20, 0.7);
+
+  /* --radius-lg for panels and server cards, --radius for the rows inside
+     them, --radius-sm for controls. */
+  --radius-lg: 20px;
+  --radius: 14px;
+  --radius-sm: 10px;
+  --radius-xs: 6px;
+  /* Every chip, badge and count bubble. Meters, status dots and the one-digit
+     count bubbles keep 999px / 50% on purpose. */
+  --radius-chip: 6px;
+
+  /* Spacing - one scale for the whole UI. Every gap between two cards is
+     --gap, every card's inner padding is --pad. */
+  --gap: 14px;
+  --gap-sm: 8px;
+  --gap-xs: 4px;
+  --pad: 14px;
+  --page-x: 20px;
+
+  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+  --mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
+
+  font: 14px/1.45 var(--sans);
+  color: var(--text);
+  background: var(--bg);
+  color-scheme: dark;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-synthesis: none;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+}
+
+#root {
+  min-height: 100vh;
+}
+
+/* The font warm-up in index.html: one run of text per face the page uses,
+   laid out on the first frame and never seen. visibility, not display: a box
+   that is not laid out never asks for its font. Pinned to a 1px box so it
+   takes no room and cannot scroll anything. */
+.font-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.font-probe .fp-500 {
+  font-weight: 500;
+}
+.font-probe .fp-600 {
+  font-weight: 600;
+}
+.font-probe .fp-700 {
+  font-weight: 700;
+}
+.font-probe .fp-mono {
+  font-family: var(--mono);
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+code {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+/* Consistent focus ring for keyboard users across every control. */
+:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* Thin scrollbars so scrollable panels do not eat layout width.
+
+   The thumb is transparent until the pointer is over the area that scrolls, or
+   something inside it has focus: a resting panel shows its content, not its
+   chrome. The track stays reserved either way, so nothing reflows as the thumb
+   fades in - this hides the scrollbar, it does not remove it. Keyboard users
+   reach the same scroller through :focus-within, and a scrollbar that is never
+   hovered is still there to be dragged the moment it is. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+*:hover,
+*:focus-within {
+  scrollbar-color: var(--border-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 4px;
+  transition: background 0.15s ease;
+}
+*:hover::-webkit-scrollbar-thumb,
+*:focus-within::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* --- Scrollbars sit midway between content and frame ---------------------
+   A list that scrolls inside a padded frame puts its scrollbar at its own
+   right edge, which is flush against the content it scrolls - the bar
+   touches the cards, the rows, the menu entries. Pulling the scroller half
+   the frame's padding outward (negative margin) and padding its content by
+   the same amount leaves the bar centred in the padding, an equal gap on
+   each side. The gutter is reserved whether or not a bar is showing, so a
+   list that shrinks below the cap does not shift sideways.
+
+   One rule for every such list, with the frame's padding named per frame:
+   panels pad by --pad, the server menu popup by --gap-sm. */
+.fleet-scroll-inner,
+.target-list,
+.fired-list,
+.host-list,
+.domain-list,
+.server-card-body {
+  --frame-pad: var(--pad);
+}
+.server-menu-list {
+  --frame-pad: var(--gap-sm);
+}
+.fleet-scroll-inner,
+.target-list,
+.fired-list,
+.host-list,
+.domain-list,
+.server-card-body,
+.server-menu-list {
+  padding-right: calc(var(--frame-pad) / 2);
+  margin-right: calc(var(--frame-pad) / -2);
+  scrollbar-gutter: stable;
+}

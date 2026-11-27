@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <!-- The brand mark from the sidebar: BoltIcon on the rounded green tile.
+       Colours are the design tokens surface / ok-bg / ok (see index.css), so
+       the tab icon and the on-page mark stay the same thing.
+       Note: a double hyphen is illegal inside an XML comment, and a browser
+       rejects the whole file for it, so the token names are written without
+       their leading dashes here. -->
+  <rect width="32" height="32" rx="8" fill="#0c0e13"/>
+  <rect width="32" height="32" rx="8" fill="#3fd68b" fill-opacity="0.12"/>
+  <path d="M13 2L4 14h6l-1 8 9-12h-6z" transform="translate(4 4)"
+        fill="#3fd68b" stroke="#3fd68b" stroke-width="1.7"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,334 @@
+/* ---------------------------------------------------------------------------
+   Edit mode: everything drawn only while a board is being arranged.
+   ---------------------------------------------------------------------------
+   Imported by EditBar.jsx, so it is its own stylesheet and arrives with the
+   edit bar's chunk, the first time edit mode starts, instead of riding in
+   the sheet index.html inlines for every first paint (fleet.css holds the
+   board itself). The footer's Edit layout button fetches it, so by the
+   time Edit layout is chosen the strips have their styles.
+   --------------------------------------------------------------------------- */
+
+/* --- Edit mode ------------------------------------------------------------ */
+/* Outside it the board is read-only, which is what a wall needs: a stray drag
+   must not rearrange a screen nobody is sitting at. Changing a panel's VIEW is
+   not gated — it only changes how that panel draws itself.
+
+   Inside it, three things: the edit bar across the top of the page
+   (EditBar.jsx), a strip inside every panel (BoardPanel.jsx PanelStrip), and
+   a dashed outline round each panel so the reader can see what moves. */
+
+:root[data-ud-edit='on'] .content .panel[data-ud-key] {
+  position: relative;
+  outline: 1.5px dashed var(--accent, var(--ok));
+  outline-offset: 2px;
+}
+/* The contents stop reacting so a drag cannot click a row underneath it — but
+   the strip, which is a child of the panel too, has to keep working. */
+:root[data-ud-edit='on'] .content .panel[data-ud-key] > *:not(.ud-strip) {
+  pointer-events: none;
+}
+/* Drag by the panel itself: its heading, its body, wherever the pointer
+   lands that is not one of the strip's controls. */
+:root[data-ud-edit='on'] .content .panel[data-ud-key] {
+  cursor: grab;
+}
+:root[data-ud-edit='on'] .content .panel[data-ud-key].ud-dragging {
+  opacity: 0.4;
+  cursor: grabbing;
+}
+
+/* The drop line: where the dragged panel will land, in the gap beside the
+   panel under the pointer. The board fills rows left to right, so "before"
+   is the gap to its left and "after" the gap to its right; a panel that has
+   the whole row to itself gets the line in the gap above or below instead,
+   which is where the dragged one will actually go. */
+:root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-drop]::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 6;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent, var(--ok));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, var(--ok)) 25%, transparent);
+  pointer-events: none;
+}
+:root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-drop='before']::before {
+  left: calc(var(--gap) / -2 - 1.5px);
+}
+:root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-drop='after']::before {
+  right: calc(var(--gap) / -2 - 1.5px);
+}
+:root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-span='6'][data-ud-drop]::before,
+:root[data-ud-edit='on'][data-ud-board='off'] .content .panel[data-ud-key][data-ud-drop]::before {
+  top: auto;
+  bottom: auto;
+  left: 0;
+  right: 0;
+  width: auto;
+  height: 3px;
+}
+:root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-span='6'][data-ud-drop='before']::before,
+:root[data-ud-edit='on'][data-ud-board='off'] .content .panel[data-ud-key][data-ud-drop='before']::before {
+  top: calc(var(--gap) / -2 - 1.5px);
+}
+:root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-span='6'][data-ud-drop='after']::before,
+:root[data-ud-edit='on'][data-ud-board='off'] .content .panel[data-ud-key][data-ud-drop='after']::before {
+  bottom: calc(var(--gap) / -2 - 1.5px);
+}
+
+/* --- The strip, inside a panel while editing ------------------------------ */
+/* The first child of the panel, in flow: a row of its own above the heading,
+   so it covers nothing, and it wraps with the panel at a phone's width. Every
+   control says what it does in words - the toolbar it replaced was eight
+   10px glyphs, and "◄ ½ ►" was a width control only to whoever built it. */
+.ud-strip {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--border-strong);
+  cursor: default;
+}
+.ud-strip .ghost-btn,
+.ud-editbar .ghost-btn,
+.ud-editbar .primary-btn {
+  padding: 0 11px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ud-strip .ghost-btn,
+.ud-editbar .ghost-btn {
+  color: var(--text);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.ud-strip .ghost-btn:hover,
+.ud-editbar .ghost-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+.ud-editbar .ghost-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ud-strip .ghost-btn:focus-visible,
+.ud-editbar .ghost-btn:focus-visible,
+.ud-editbar .primary-btn:focus-visible,
+.ud-width button:focus-visible,
+.ud-height button:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 1px;
+}
+.ud-strip .ud-drag {
+  cursor: grab;
+}
+.ud-strip .ud-drag > span {
+  color: var(--text-faint);
+}
+/* Earlier and later as buttons, for a touch screen only: a finger can
+   neither drag here nor press an arrow key. */
+.ud-steps {
+  display: none;
+  gap: 4px;
+}
+.ud-steps .ghost-btn {
+  width: 32px;
+  padding: 0;
+}
+@media (pointer: coarse) {
+  .ud-steps {
+    display: inline-flex;
+  }
+}
+.ud-strip-lab {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+/* The widths as one segmented control, the one in use filled. */
+.ud-width,
+.ud-height {
+  display: inline-flex;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.ud-width button,
+.ud-height button {
+  padding: 5px 9px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.ud-width button:hover,
+.ud-height button:hover {
+  background: var(--surface-hover);
+}
+.ud-width button[aria-pressed='true'],
+.ud-height button[aria-pressed='true'] {
+  background: var(--accent, var(--ok));
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.ud-strip-gap,
+.ud-editbar-gap {
+  flex: 1;
+}
+/* A picker's button: its value and a caret, as a select would read. */
+.ghost-btn.ud-sel {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.ud-caret {
+  flex: none;
+  color: var(--text-faint);
+}
+/* --- The edit bar ---------------------------------------------------------- */
+/* EditBar.jsx: the first thing in `.content` while a board is being edited,
+   stuck under the top bar (whose height Header.jsx publishes as
+   --topbar-height) so that Done is never scrolled away. Under the top bar's
+   own z-index (10), so the top bar's popovers still open over it. */
+.ud-editbar {
+  position: sticky;
+  top: var(--topbar-height, 0px);
+  z-index: 9;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  /* Solid: it sticks over the panels while they scroll under it, and on the
+     glass theme --surface-2 alone let their controls read through. The tint
+     is laid on --pop, the solid sheet colour, so it looks as it did. */
+  background: linear-gradient(var(--surface-2), var(--surface-2)), var(--pop, var(--surface));
+  border: 1px solid var(--accent, var(--ok));
+  border-radius: var(--radius);
+  box-shadow: 0 10px 24px var(--shadow);
+}
+/* On the board it takes a whole row, above the page errors and "What
+   changed" (orders -2 and -1). */
+:root[data-ud-board='on'][data-ud-overview='on'] .content > .ud-editbar {
+  grid-column: 1 / -1;
+  order: -3;
+}
+.ud-editbar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent, var(--ok));
+}
+.ud-editbar-hint {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.ud-editbar-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.ud-editbar-confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ud-editbar-ask {
+  font-size: 12.5px;
+  color: var(--text);
+}
+.ud-pick {
+  position: relative;
+  display: inline-flex;
+}
+/* The bar's lists open under their button, from its left edge - the bar
+   runs the page's width, and the pickers sit in its middle. */
+.ud-menu.ud-bar-menu {
+  left: 0;
+  right: auto;
+  width: 250px;
+}
+.ud-bar-menu button {
+  grid-template-columns: 1fr;
+}
+/* The entries of the strip's and the bar's lists, as bare as the floating
+   toolbar's (fleet.css .ud-tools button): the app's button look is for
+   buttons, and these are rows of a list. :where() keeps this under the
+   list's own hover and pressed rules. */
+:where(.ud-strip, .ud-editbar) .ud-menu button {
+  border: 0;
+  background: none;
+  color: var(--text-faint);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ud-bar-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ud-bar-checks .ud-dock-note {
+  margin: 2px 6px 4px;
+}
+@media (max-width: 700px) {
+  .ud-editbar-hint {
+    display: none;
+  }
+  /* The last picker's list would run off the right edge of a phone. */
+  .ud-editbar .ud-pick:last-of-type .ud-bar-menu {
+    left: auto;
+    right: 0;
+  }
+}
+
+/* --- The server page's widgets, while editing ---------------------------- */
+
+/* A half is under 370px below this, and every widget takes the row: the
+   drop line goes in the gap above or below. */
+@container uddetail (max-width: 800px) {
+  :root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-drop]::before {
+    top: auto;
+    bottom: auto;
+    left: 0;
+    right: 0;
+    width: auto;
+    height: 3px;
+  }
+  :root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-drop='before']::before {
+    top: calc(var(--gap) / -2 - 1.5px);
+  }
+  :root[data-ud-edit='on'] .content .panel[data-ud-key][data-ud-drop='after']::before {
+    bottom: calc(var(--gap) / -2 - 1.5px);
+  }
+}
+
+:root[data-ud-edit='on'] .ud-slot:has(> .ud-slot-body:empty) {
+  display: flex;
+}
+:root[data-ud-edit='on'] .ud-slot-body:empty::after {
+  content: 'Nothing to show on this server.';
+  font-size: 12px;
+  color: var(--text-faint);
+}
+/* While editing, the wrapper is the panel's frame (it carries `.panel`), so
+   the section inside gives up its own rather than drawing a second box
+   inside the first. */
+:root[data-ud-edit='on'] .ud-slot > .ud-slot-body > .panel {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
+}

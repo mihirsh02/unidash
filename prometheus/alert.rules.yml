@@ -1,0 +1,1807 @@
+# ---------------------------------------------------------------------------
+# Server-side alert rules
+# ---------------------------------------------------------------------------
+# The dashboard colours its cards live, from each server's own lines (its
+# effective_thresholds - the same figures these rules read as
+# unidash_threshold, see backend/app/thresholds.py). These rules
+# are the durable half: Prometheus evaluates them continuously, whether or not
+# anyone has the dashboard open, and they are what Alertmanager routes to
+# Cliq (alertmanager.yml).
+#
+# Each rule is expressed twice, once per metric dialect, because Linux
+# (node_exporter) and Windows (windows_exporter) name everything differently.
+# ---------------------------------------------------------------------------
+
+groups:
+  # ---------------------------------------------------------------------------
+  # The fleet's figures, recorded
+  # ---------------------------------------------------------------------------
+  # CPU, memory and disk for every server, worked out once per evaluation here
+  # instead of by every open dashboard on every refresh tick. The fleet cards
+  # read these (src/lib/fleetBatch.js), and the CPU and memory rules below
+  # compare the same series against each server's threshold, so the number
+  # on a card and the number an alert fires on are one number.
+  #
+  # Dialect-folded: a Linux and a Windows host land in the SAME series name,
+  # told apart by `os`, so the dashboard asks one query per figure for the
+  # whole fleet instead of one per dialect. Each expression is its dialect's
+  # role in src/metrics.js (cpu, memory, diskOverall) with the labels kept to
+  # server_id, server_name and os - one series per server, however many
+  # addresses it is scraped at. Keep the two in step.
+  #
+  # unidash:disk_percent is the whole machine's storage - every real
+  # filesystem's used bytes over their capacity - because that is what the
+  # card's Disk ring shows. The DiskFull rules stay per filesystem: they have
+  # to name the volume that is full.
+  #
+  # Every 30s, the scrape interval: evaluating more often would recompute
+  # the same samples. A fresh Prometheus has no recorded value until the
+  # first evaluation, which the dashboard covers by asking the raw
+  # expression for a figure that comes back empty.
+  - name: unidash-fleet
+    interval: 30s
+    rules:
+      - record: unidash:cpu_percent
+        expr: |
+          100 - (avg by (server_id, server_name, os) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100)
+          or
+          100 - (avg by (server_id, server_name, os) (rate(windows_cpu_time_total{mode="idle"}[5m])) * 100)
+
+      - record: unidash:memory_percent
+        expr: |
+          max by (server_id, server_name, os) ((1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100)
+          or
+          max by (server_id, server_name, os) ((1 - windows_memory_available_bytes / windows_memory_physical_total_bytes) * 100)
+
+      # The fstype and mountpoint filter is REAL_FS in src/metrics.js, not the
+      # DiskFull rules' stricter one: the card counts a WSL machine's host
+      # drive, which is where its virtual disk lives (see metrics.js).
+      - record: unidash:disk_percent
+        expr: |
+          100 * (1 -
+            sum by (server_id, server_name, os) (max by (server_id, server_name, os, device) (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|rootfs|nfs.*|cifs|smb.*|fuse.*|autofs", mountpoint!~"/usr/lib/wsl/.*"}))
+            / sum by (server_id, server_name, os) (max by (server_id, server_name, os, device) (node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|rootfs|nfs.*|cifs|smb.*|fuse.*|autofs", mountpoint!~"/usr/lib/wsl/.*"}))
+          )
+          or
+          100 * (1 -
+            sum by (server_id, server_name, os) (max by (server_id, server_name, os, volume) (windows_logical_disk_free_bytes{volume!~"HarddiskVolume.*"}))
+            / sum by (server_id, server_name, os) (max by (server_id, server_name, os, volume) (windows_logical_disk_size_bytes{volume!~"HarddiskVolume.*"}))
+          )
+
+      # Availability: 1 while a server answers at any of its addresses, 0
+      # while it answers at none - one sample per server per evaluation, so
+      # the share of a window it was up is its 1 samples over all of them,
+      # and the time it was down is its 0 samples times this group's 30s.
+      # The dashboard's Availability figures and the weekly digest read this
+      # (src/lib/availability.js, backend/app/digest.py) rather than folding
+      # every address's `up` over thirty days on each refresh.
+      #
+      # Active servers only. An inactive machine is one nobody expects to be
+      # on, and an archived one is not scraped at all: time in either state
+      # is left out of the figures, not counted as downtime. Both scrape jobs,
+      # hosts and network devices alike. History starts when this rule was
+      # first loaded; there is nothing recorded before that to count.
+      - record: unidash_up_by_server
+        expr: max by (server_id, server_name, os) (up{job=~"unidash|unidash_snmp", server_state="active"})
+
+  - name: unidash-host
+    rules:
+      # ---- Scope -----------------------------------------------------------
+      # A machine marked inactive in the dashboard raises no alerts at all: a
+      # spare that is off most of the time is not an incident, and neither is
+      # its disk filling up while nobody uses it. `server_state` is a label the
+      # UniDash API writes into the file_sd document.
+      #
+      # Recorded rather than repeated: every alert below joins against this, so
+      # the rule for "which hosts do we care about" is written once. It is
+      # first in the group because Prometheus evaluates a group in order, which
+      # keeps it fresh for the rules that use it.
+      #
+      # Keyed by `server_id`, not `instance`. A server may have several
+      # addresses (a laptop on the office LAN and on home Wi-Fi; a host with
+      # two NICs), each its own `instance`, all carrying the same `server_id`
+      # from the UniDash API. `max by` folds them: a machine is active if it
+      # answers at any of its addresses. Every rule below joins `on
+      # (server_id)` for the same reason - so they fire once per machine, not
+      # once per address it happens to have.
+      #
+      # ServerDown cannot use it - it fires when `up == 0`, and this series
+      # only exists for hosts that are up - so that rule folds `up` itself.
+      #
+      # Two jobs: the fleet's exporters (unidash) and the network devices,
+      # scraped through snmp-exporter (unidash_snmp). Both carry the same
+      # target labels from the same inventory document, and each row is in
+      # exactly one of them.
+      - record: unidash_active
+        expr: max by (server_id, server_name) (up{job=~"unidash|unidash_snmp", server_state="active"} == 1)
+
+      # ---- Up / down -------------------------------------------------------
+      # Scoped by `server_state` directly, for the reason given above. An
+      # inactive machine is still scraped, so its metrics appear whenever it
+      # is up; it is just not an incident when it is not.
+      #
+      # `max by (server_id)`: a machine with several addresses is down only
+      # when it answers at none of them. Its off-network address is always
+      # unreachable and is not an incident.
+      # `for: 30s`: two failed scrapes in a row at the 30s scrape interval, so
+      # one lost packet is not an incident. The dashboard shows the alert as
+      # pending from the first failed scrape.
+      #
+      # `platform` and `host_server_id` are carried through so Alertmanager
+      # can tell a WSL guest's outage from its Windows host's and mute the
+      # first while the second fires (alertmanager.yml, inhibit_rules).
+      - alert: ServerDown
+        expr: max by (server_id, server_name, os, platform, host_server_id) (up{job=~"unidash|unidash_snmp", server_state="active"}) == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          title: 'Server unreachable'
+          summary: '{{ $labels.server_name }} is unreachable'
+          description: 'Prometheus cannot scrape {{ $labels.server_name }} at any of its addresses.'
+
+      # ---- Temperature -----------------------------------------------------
+      # One metric on both operating systems - unidash_temperature_celsius,
+      # written by the agents in agents/{windows,linux}/ with a `kind` label -
+      # so, unlike the rules below, these need no per-dialect twin. Hosts without the
+      # script publish nothing and simply never match. Windows additionally
+      # has the exporter's ACPI zones, folded into the CPU rule.
+      #
+      # `for` is long on purpose: a CPU touches 90°C for a few seconds under a
+      # compile and comes straight back, and that is not an incident. Five
+      # minutes at the line is a cooling problem.
+      - alert: CPUTemperatureHigh
+        expr: |
+          max by (server_id, server_name) (
+            unidash_temperature_celsius{kind="cpu"} or windows_thermalzone_temperature_celsius
+          ) > 90
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          title: 'CPU too hot'
+          summary: '{{ $labels.server_name }} CPU at {{ $value | printf "%.0f" }}°C'
+          description: 'The hottest CPU sensor on {{ $labels.server_name }} has been above 90°C for 5 minutes.'
+          value: '{{ $value | printf "%.0f" }}°C'
+          threshold: '90°C'
+
+      # Disks run cooler and die hotter: 65°C is over the rated ceiling of
+      # every spinning disk and at the throttle point of most NVMe drives.
+      - alert: DiskTemperatureHigh
+        expr: |
+          max by (server_id, server_name, kind, sensor) (
+            unidash_temperature_celsius{kind=~"ssd|hdd"}
+          ) > 65
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Drive too hot'
+          summary: '{{ $labels.server_name }} {{ $labels.kind | toUpper }} {{ $labels.sensor }} at {{ $value | printf "%.0f" }}°C'
+          description: 'A drive on {{ $labels.server_name }} has been above 65°C for 10 minutes.'
+          value: '{{ $value | printf "%.0f" }}°C'
+          threshold: '65°C'
+
+      # ---- CPU and memory ---------------------------------------------------
+      # Judged against the server's own line, not one line for the fleet: a
+      # database server uses most of its memory on purpose, and under a fixed
+      # 80% a SQL Server box fired HighMemoryWindows for ever. The line is
+      # unidash_threshold{metric, level="warn"}, which the UniDash API
+      # publishes for every scraped server from its role and its own
+      # overrides (backend/app/thresholds.py); `warn` is the line these rules
+      # always fired at, and the dashboard's red is `crit`.
+      #
+      # The reading is the recorded series from the unidash-fleet group below
+      # - the same number the fleet card shows, so the two cannot disagree.
+      #
+      # Two arms. The first compares against the server's threshold series.
+      # The second is the old fixed line for a server that has none, because
+      # a scrape of the API that failed must not silence every CPU and memory
+      # alert in the fleet: `unless on (server_id)` keeps it to exactly the
+      # servers the first arm cannot judge. `group_left` because a rename
+      # leaves the old and new server_name side by side for one rate window.
+      #
+      # The `threshold` annotation asks Prometheus for the line it compared
+      # against - a template cannot read the right-hand side of a join - and
+      # says the fixed line when there is no series, which is then the line
+      # the second arm used.
+      - alert: HighCPULinux
+        expr: |
+          (
+            unidash:cpu_percent{os="linux"} > on (server_id) group_left unidash_threshold{metric="cpu", level="warn"}
+            or
+            unidash:cpu_percent{os="linux"} > 80 unless on (server_id) unidash_threshold{metric="cpu", level="warn"}
+          )
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'High CPU'
+          summary: '{{ $labels.server_name }} CPU at {{ $value | printf "%.0f" }}%'
+          description: 'Above the {{ with printf `unidash_threshold{server_id=%q,metric="cpu",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}80{{ end }}% limit for 5 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '{{ with printf `unidash_threshold{server_id=%q,metric="cpu",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}80{{ end }}%'
+
+      - alert: HighCPUWindows
+        expr: |
+          (
+            unidash:cpu_percent{os="windows"} > on (server_id) group_left unidash_threshold{metric="cpu", level="warn"}
+            or
+            unidash:cpu_percent{os="windows"} > 80 unless on (server_id) unidash_threshold{metric="cpu", level="warn"}
+          )
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'High CPU'
+          summary: '{{ $labels.server_name }} CPU at {{ $value | printf "%.0f" }}%'
+          description: 'Above the {{ with printf `unidash_threshold{server_id=%q,metric="cpu",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}80{{ end }}% limit for 5 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '{{ with printf `unidash_threshold{server_id=%q,metric="cpu",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}80{{ end }}%'
+
+      - alert: HighMemoryLinux
+        expr: |
+          (
+            unidash:memory_percent{os="linux"} > on (server_id) group_left unidash_threshold{metric="memory", level="warn"}
+            or
+            unidash:memory_percent{os="linux"} > 80 unless on (server_id) unidash_threshold{metric="memory", level="warn"}
+          )
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'High memory'
+          summary: '{{ $labels.server_name }} memory at {{ $value | printf "%.0f" }}%'
+          description: 'Above the {{ with printf `unidash_threshold{server_id=%q,metric="memory",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}80{{ end }}% limit for 5 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '{{ with printf `unidash_threshold{server_id=%q,metric="memory",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}80{{ end }}%'
+
+      - alert: HighMemoryWindows
+        expr: |
+          (
+            unidash:memory_percent{os="windows"} > on (server_id) group_left unidash_threshold{metric="memory", level="warn"}
+            or
+            unidash:memory_percent{os="windows"} > 80 unless on (server_id) unidash_threshold{metric="memory", level="warn"}
+          )
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'High memory'
+          summary: '{{ $labels.server_name }} memory at {{ $value | printf "%.0f" }}%'
+          description: 'Above the {{ with printf `unidash_threshold{server_id=%q,metric="memory",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}80{{ end }}% limit for 5 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '{{ with printf `unidash_threshold{server_id=%q,metric="memory",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}80{{ end }}%'
+
+      # ---- Disk ------------------------------------------------------------
+      # The fstype exclusion is REAL_FS from src/metrics.js plus 9p and drvfs.
+      # The dashboard DOES show a WSL machine's host drive (its /mnt/c), because
+      # that drive is where its virtual disk lives and is its real constraint;
+      # the rules leave it out because the Windows host already alerts on that
+      # same drive, and a second alert from inside WSL would be the same fact
+      # twice. Keep the pseudo-filesystem part of the two lists in step.
+      #
+      # Judged against the server's own line, like CPU and memory above, with
+      # the old 85% for a server that has no threshold series. Per filesystem
+      # rather than the recorded whole-machine figure: the alert has to say
+      # WHICH volume is full, and a machine's worst volume can be at 96% while
+      # all of its storage together is half empty. The threshold is per
+      # server, so every filesystem of a machine is held to the same line.
+      - alert: DiskFullLinux
+        expr: |
+          (
+            100 - (
+              node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|rootfs|9p|drvfs|nfs.*|cifs|smb.*|fuse.*|autofs"}
+              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|rootfs|9p|drvfs|nfs.*|cifs|smb.*|fuse.*|autofs"} * 100
+            ) > on (server_id) group_left unidash_threshold{metric="disk", level="warn"}
+            or
+            100 - (
+              node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|rootfs|9p|drvfs|nfs.*|cifs|smb.*|fuse.*|autofs"}
+              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|rootfs|9p|drvfs|nfs.*|cifs|smb.*|fuse.*|autofs"} * 100
+            ) > 85 unless on (server_id) unidash_threshold{metric="disk", level="warn"}
+          )
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          title: 'Disk nearly full'
+          summary: '{{ $labels.server_name }} disk {{ $labels.mountpoint }} at {{ $value | printf "%.0f" }}%'
+          description: 'Above the {{ with printf `unidash_threshold{server_id=%q,metric="disk",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}85{{ end }}% limit for 10 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '{{ with printf `unidash_threshold{server_id=%q,metric="disk",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}85{{ end }}%'
+
+      # Unlettered system and recovery volumes (HarddiskVolume2, ...) are small
+      # and permanently near full, so they are excluded here exactly as they are
+      # in the dashboard's dialect. Without this the rule pages about
+      # HarddiskVolume5 at 99% forever, which is how people learn to ignore
+      # disk alerts.
+      - alert: DiskFullWindows
+        expr: |
+          (
+            100 - (
+              windows_logical_disk_free_bytes{volume!~"HarddiskVolume.*"}
+              / windows_logical_disk_size_bytes{volume!~"HarddiskVolume.*"} * 100
+            ) > on (server_id) group_left unidash_threshold{metric="disk", level="warn"}
+            or
+            100 - (
+              windows_logical_disk_free_bytes{volume!~"HarddiskVolume.*"}
+              / windows_logical_disk_size_bytes{volume!~"HarddiskVolume.*"} * 100
+            ) > 85 unless on (server_id) unidash_threshold{metric="disk", level="warn"}
+          )
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          title: 'Disk nearly full'
+          summary: '{{ $labels.server_name }} disk {{ $labels.volume }} at {{ $value | printf "%.0f" }}%'
+          description: 'Above the {{ with printf `unidash_threshold{server_id=%q,metric="disk",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}85{{ end }}% limit for 10 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '{{ with printf `unidash_threshold{server_id=%q,metric="disk",level="warn"}` $labels.server_id | query }}{{ . | first | value | printf "%g" }}{{ else }}85{{ end }}%'
+
+      # ---- Services --------------------------------------------------------
+      # The same set operation the Services panel runs: services Windows was
+      # told to start automatically, minus the ones currently running. The
+      # ignore list mirrors SERVICE_IGNORE in src/config.js - Windows reports
+      # trigger-start services as "auto" too, and they are stopped by design.
+      # Keep the two lists in step; they are duplicated because Prometheus
+      # cannot read the dashboard's config.
+      - alert: WindowsServiceNotRunning
+        expr: |
+          windows_service_start_mode{start_mode="auto", name!~"DoSvc|MapsBroker|StiSvc|WbioSrvc|sppsvc|gpsvc|BITS|InventorySvc|WaaSMedicSvc|edgeupdate.*|MicrosoftEdgeElevationService|GoogleUpdater.*|brave.*|.*_[0-9a-f]{4,}"} == 1
+          unless on (instance, name) windows_service_state{state="running"} == 1
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Service stopped'
+          summary: '{{ $labels.server_name }}: service {{ $labels.name }} is not running'
+          description: 'Set to start automatically but not running for 5 minutes.'
+
+      - alert: SystemdUnitFailed
+        expr: |
+          node_systemd_unit_state{state="failed"} == 1
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Unit failed'
+          summary: '{{ $labels.server_name }}: unit {{ $labels.name }} has failed'
+
+      # ---- Windows updates -------------------------------------------------
+      # Patching is scheduled work, not an incident, so these wait hours rather
+      # than minutes before they are worth telling anyone about.
+      - alert: WindowsUpdatesPending
+        expr: |
+          count by (server_id, server_name) (windows_update_pending_info) > 0
+          and on (server_id) unidash_active
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          title: 'Updates pending'
+          summary: '{{ $labels.server_name }} has {{ $value }} pending Windows updates'
+          value: '{{ $value }}'
+
+      - alert: WindowsCriticalUpdatePending
+        expr: |
+          count by (server_id, server_name) (windows_update_pending_info{severity="Critical"}) > 0
+          and on (server_id) unidash_active
+        for: 1h
+        labels:
+          severity: critical
+        annotations:
+          title: 'Critical updates pending'
+          summary: '{{ $labels.server_name }} has {{ $value }} critical Windows updates pending'
+          value: '{{ $value }}'
+
+      # Linux equivalents, from node_exporter's textfile collector. Security
+      # updates get their own rule because they are the ones with a deadline:
+      # 41 ordinary packages pending is a Tuesday.
+      - alert: SecurityUpdatesPendingLinux
+        expr: |
+          sum by (server_id, server_name) (apt_security_upgrades_pending) > 0
+          and on (server_id) unidash_active
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          title: 'Security updates pending'
+          summary: '{{ $labels.server_name }} has {{ $value }} security updates pending'
+          value: '{{ $value }}'
+
+      - alert: RebootRequiredLinux
+        expr: |
+          node_reboot_required == 1
+          and on (server_id) unidash_active
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          title: 'Reboot required'
+          summary: '{{ $labels.server_name }} needs a reboot to finish applying updates'
+
+      # ---- Capacity --------------------------------------------------------
+      # A disk at 60% and filling fast needs attention before one at 86% that
+      # has been flat for a year, which a threshold alone cannot say.
+      #
+      # The value is the forecast itself - days until the free space runs out
+      # at the last 6 hours' rate: free bytes over the rate they are falling
+      # at. `> 0` keeps only disks that are filling (a flat or emptying disk
+      # divides by zero or a negative and drops out), `< 4` is the warning
+      # line. It used to be `predict_linear(...) < 0`, a yes/no that could only
+      # say "within 4 days" whether the answer was four days or four hours.
+      - alert: DiskFillingUpLinux
+        expr: |
+          (
+            node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|rootfs|9p|drvfs|nfs.*|cifs|smb.*|fuse.*|autofs"}
+            / -deriv(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|rootfs|9p|drvfs|nfs.*|cifs|smb.*|fuse.*|autofs"}[6h])
+          ) / 86400 > 0 < 4
+          and on (server_id) unidash_active
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          title: 'Disk filling up'
+          summary: '{{ $labels.server_name }} disk {{ $labels.mountpoint }} full in ~{{ $value | printf "%.1f" }} days'
+          description: 'At the rate it has been filling for the last 6 hours.'
+          value: '~{{ $value | printf "%.1f" }} days'
+          threshold: '4 days'
+
+      - alert: DiskFillingUpWindows
+        expr: |
+          (
+            windows_logical_disk_free_bytes{volume!~"HarddiskVolume.*"}
+            / -deriv(windows_logical_disk_free_bytes{volume!~"HarddiskVolume.*"}[6h])
+          ) / 86400 > 0 < 4
+          and on (server_id) unidash_active
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          title: 'Disk filling up'
+          summary: '{{ $labels.server_name }} disk {{ $labels.volume }} full in ~{{ $value | printf "%.1f" }} days'
+          description: 'At the rate it has been filling for the last 6 hours.'
+          value: '~{{ $value | printf "%.1f" }} days'
+          threshold: '4 days'
+
+  # ---------------------------------------------------------------------------
+  # Network devices
+  # ---------------------------------------------------------------------------
+  # Switches, routers and anything else that answers SNMP, through
+  # snmp-exporter (the unidash_snmp job; deploy/compose/snmp.yml lists what is
+  # read). A device that does not answer at all is ServerDown above, like any
+  # server. These are what a device that does answer can say is wrong: its
+  # ports, its restarts, its processor and memory, and - "By device type",
+  # below - a UPS's battery, a PDU's load, a sensor's readings and a NAS's
+  # volumes.
+  #
+  # Scoped and folded like the host rules: `and on (server_id)
+  # unidash_active`, and `max by (server_id, ...)` so a device reachable at
+  # two addresses fires once. The interface rules keep the interface's names
+  # (ifName, ifAlias) so each alert says which port; Alertmanager groups them
+  # by server_name, so a switch losing ten ports is one notification.
+  - name: unidash-network
+    rules:
+      # An interface that is enabled and has no link: admin status up (1),
+      # operational status down (2) or lowerLayerDown (7). dormant, testing
+      # and notPresent are states a device reports on purpose. Loopbacks,
+      # VLAN, tunnel and other virtual interfaces are left out - their state
+      # follows a physical port's, which alerts on its own.
+      #
+      # Only an interface that has been up at some point in the last day. A
+      # switch's unused ports are normally left enabled with nothing plugged
+      # in - on an access switch, most of them - and without this every one
+      # would fire for as long as it is unused. The incident is a port that
+      # was carrying a link and lost it; a port dark for a day is unused or
+      # already known about, and the Interfaces panel still lists it first.
+      # (min_over_time works because up is the lowest status value there is.)
+      - alert: NetworkInterfaceDown
+        expr: |
+          max by (server_id, server_name, ifName, ifAlias) (
+            (ifOperStatus{job="unidash_snmp"} == 2 or ifOperStatus{job="unidash_snmp"} == 7)
+            and on (instance, ifIndex) ifAdminStatus == 1
+            and on (instance, ifIndex) min_over_time(ifOperStatus[1d]) == 1
+            unless on (instance, ifIndex) ifType_info{ifType=~"softwareLoopback|propVirtual|l2vlan|l3ipvlan|tunnel"}
+          )
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Interface down'
+          summary: '{{ $labels.server_name }} {{ $labels.ifName }} is down'
+          description: '{{ $labels.ifName }}{{ if $labels.ifAlias }} ({{ $labels.ifAlias }}){{ end }} on {{ $labels.server_name }} is enabled but has had no link for 5 minutes.'
+
+      # A port whose link keeps going down and coming back. Not from the poll:
+      # a flap that starts and ends between two 30-second scrapes leaves
+      # nothing in ifOperStatus, and a flapping port does exactly that. From
+      # the device's own linkDown / linkUp traps and syslog lines instead,
+      # counted by the events receiver the moment they arrive
+      # (unidash_device_link_events_total, backend/app/events_receiver.py).
+      #
+      # More than four changes on one port in ten minutes: two full flaps are
+      # a cable being reseated, three are not. Each source is summed on its
+      # own and the larger taken, because a device sending both traps and
+      # syslog tells of every change twice. increase() misses the very first
+      # change the receiver ever counts for a port (its series starts at 1,
+      # not 0), which the threshold absorbs; a receiver restart resets the
+      # counters, which increase() handles. No `for`: the window is the wait.
+      - alert: NetworkPortFlapping
+        expr: |
+          max by (server_id, server_name, port) (
+            sum by (server_id, server_name, port, source) (
+              increase(unidash_device_link_events_total{job="unidash_events"}[10m])
+            )
+          ) > 4
+          and on (server_id) unidash_active
+        labels:
+          severity: warning
+        annotations:
+          title: 'Port flapping'
+          summary: '{{ $labels.server_name }} {{ $labels.port }} is flapping'
+          description: '{{ $labels.port }} on {{ $labels.server_name }} has changed link state {{ $value | printf "%.0f" }} times in 10 minutes - usually the cable, the optic or the device at the other end. The device''s Events panel lists each change.'
+          value: '{{ $value | printf "%.0f" }} in 10m'
+          threshold: '4 in 10m'
+
+      # Errors are frames that arrived damaged or could not be sent: a bad
+      # cable, a failing optic, a duplex mismatch. Ten a minute for ten
+      # minutes, both directions together; a healthy link counts none.
+      - alert: NetworkInterfaceErrors
+        expr: |
+          max by (server_id, server_name, ifName, ifAlias) (
+            (rate(ifInErrors{job="unidash_snmp"}[5m]) + rate(ifOutErrors{job="unidash_snmp"}[5m])) * 60
+          ) > 10
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Interface errors'
+          summary: '{{ $labels.server_name }} {{ $labels.ifName }} at {{ $value | printf "%.0f" }} errors a minute'
+          description: '{{ $labels.ifName }}{{ if $labels.ifAlias }} ({{ $labels.ifAlias }}){{ end }} on {{ $labels.server_name }} has counted more than 10 errors a minute for 10 minutes - usually the cable, the optic or a duplex mismatch.'
+          value: '{{ $value | printf "%.0f" }}/min'
+          threshold: '10/min'
+
+      # Traffic against the link's own speed, each direction on its own: a
+      # link full inbound is full whatever it sends. ifHighSpeed is in Mbit/s,
+      # so x 1e6 for bits and / 100 for a percentage is x 1e4. An interface
+      # that reports no speed (0) is left out rather than read as infinitely
+      # full.
+      - alert: NetworkLinkSaturated
+        expr: |
+          max by (server_id, server_name, ifName, ifAlias, direction) (
+              label_replace(8 * rate(ifHCInOctets{job="unidash_snmp"}[5m]), "direction", "in", "", "")
+                / on (instance, ifIndex) group_left() (ifHighSpeed * 1e4 > 0)
+            or
+              label_replace(8 * rate(ifHCOutOctets{job="unidash_snmp"}[5m]), "direction", "out", "", "")
+                / on (instance, ifIndex) group_left() (ifHighSpeed * 1e4 > 0)
+          ) > 85
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Link saturated'
+          summary: '{{ $labels.server_name }} {{ $labels.ifName }} {{ $labels.direction }} at {{ $value | printf "%.0f" }}%'
+          description: '{{ $labels.ifName }}{{ if $labels.ifAlias }} ({{ $labels.ifAlias }}){{ end }} on {{ $labels.server_name }} has run above 85% of its link speed ({{ $labels.direction }}bound) for 10 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '85%'
+
+      # sysUpTime went backwards: the device (strictly, its SNMP agent, which
+      # on a switch is the device) restarted. Shown for the hour after, so a
+      # reboot overnight is still there in the morning; a device that was
+      # down for longer than the hour already said so as ServerDown. The
+      # counter also wraps after 497 days up, which reads the same way.
+      - alert: NetworkDeviceRebooted
+        expr: |
+          max by (server_id, server_name) (resets(sysUpTime{job="unidash_snmp"}[1h])) > 0
+          and on (server_id) unidash_active
+        labels:
+          severity: warning
+        annotations:
+          title: 'Device restarted'
+          summary: '{{ $labels.server_name }} restarted'
+          description: '{{ $labels.server_name }} has restarted in the last hour (its uptime went back to zero).'
+
+      # HOST-RESOURCES-MIB, which firewalls, routers and some switches
+      # implement and many do not; a device without it has no series and
+      # never matches. 85, not the servers' 80: a network device runs its
+      # control plane warm by design.
+      - alert: NetworkDeviceHighCPU
+        expr: |
+          avg by (server_id, server_name) (hrProcessorLoad{job="unidash_snmp"}) > 85
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'High CPU'
+          summary: '{{ $labels.server_name }} CPU at {{ $value | printf "%.0f" }}%'
+          description: 'Above the 85% limit for 10 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '85%'
+
+      # RAM is the storage pool typed hrStorageRam (1.3.6.1.2.1.25.2.1.2).
+      # Each pool counts in its own allocation units, so each is turned into
+      # bytes before pools are added up.
+      - alert: NetworkDeviceHighMemory
+        expr: |
+          max by (server_id, server_name) (
+            100 * sum by (server_id, server_name, instance) (hrStorageUsed{job="unidash_snmp", hrStorageType="1.3.6.1.2.1.25.2.1.2"} * hrStorageAllocationUnits)
+              / sum by (server_id, server_name, instance) (hrStorageSize{job="unidash_snmp", hrStorageType="1.3.6.1.2.1.25.2.1.2"} * hrStorageAllocationUnits)
+          ) > 85
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'High memory'
+          summary: '{{ $labels.server_name }} memory at {{ $value | printf "%.0f" }}%'
+          description: 'Above the 85% limit for 10 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '85%'
+
+      # ---- By device type ----------------------------------------------------
+      # What a UPS, a PDU, a sensor box and a NAS report, read through the
+      # vendor MIBs deploy/compose/snmp.yml lists for the type and the
+      # standard one beside them. Each rule folds the alternatives exactly as
+      # the role of the same figure does in src/metrics/network.js (a test
+      # there holds the two to the same metric names): a device answers for
+      # one vendor, and a device that answers for none never matches.
+
+      # On battery: the power to the UPS is out. APC's output state, then
+      # CyberPower's and PowerCom's upsBaseOutputStatus onBattery(3), then
+      # RFC 1628's upsOutputSource battery(5). A minute, so a transfer while
+      # the generator starts, or the UPS's own self-test, stays quiet.
+      - alert: UPSOnBattery
+        expr: |
+          (
+              max by (server_id, server_name) (upsBasicOutputStatus{job="unidash_snmp", upsBasicOutputStatus="onBattery"})
+            or
+              max by (server_id, server_name) (upsBaseOutputStatus{job="unidash_snmp"} == bool 3)
+            or
+              max by (server_id, server_name) (upsOutputSource{job="unidash_snmp"} == bool 5)
+          ) == 1
+          and on (server_id) unidash_active
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          title: 'UPS on battery'
+          summary: '{{ $labels.server_name }} is running on battery'
+          description: '{{ $labels.server_name }} has been running on its battery for a minute: the power to it is out.'
+
+      # Under ten minutes of runtime, or under 20% charge - whichever comes
+      # first, on battery or off it (a battery that reads low on mains has
+      # failed its own charge). Runtime in seconds: APC's already is,
+      # CyberPower's is in hundredths, RFC 1628's in minutes. Ten minutes is
+      # time to shut servers down cleanly; 20% is where most UPSs start
+      # their own low-battery warning.
+      - alert: UPSBatteryLow
+        expr: |
+          (
+            (
+                max by (server_id, server_name) (upsAdvBatteryRunTimeRemaining_seconds{job="unidash_snmp"})
+              or
+                max by (server_id, server_name) (upsAdvanceBatteryRunTimeRemaining{job="unidash_snmp"} / 100)
+              or
+                max by (server_id, server_name) (upsEstimatedMinutesRemaining{job="unidash_snmp"} * 60)
+            ) < 600
+            or
+            (
+                max by (server_id, server_name) (upsHighPrecBatteryCapacity{job="unidash_snmp"})
+              or
+                max by (server_id, server_name) (upsAdvBatteryCapacity{job="unidash_snmp"})
+              or
+                max by (server_id, server_name) (upsAdvanceBatteryCapacity{job="unidash_snmp"})
+              or
+                max by (server_id, server_name) (upsSmartBatteryCapacity{job="unidash_snmp"})
+              or
+                max by (server_id, server_name) (upsEstimatedChargeRemaining{job="unidash_snmp"})
+            ) < 20
+          )
+          and on (server_id) unidash_active
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          title: 'UPS battery low'
+          summary: '{{ $labels.server_name }} battery is low'
+          description: '{{ $labels.server_name }} has under 10 minutes of runtime or under 20% charge left.'
+          threshold: '10 min or 20%'
+
+      # Output load against what the UPS is rated for; RFC 1628's per phase,
+      # the most loaded one. 90: at 100 the UPS drops its load or goes to
+      # bypass, and the battery's runtime shrinks with every percent before.
+      - alert: UPSOverload
+        expr: |
+          (
+              max by (server_id, server_name) (upsHighPrecOutputLoad{job="unidash_snmp"})
+            or
+              max by (server_id, server_name) (upsAdvOutputLoad{job="unidash_snmp"})
+            or
+              max by (server_id, server_name) (upsAdvanceOutputLoad{job="unidash_snmp"})
+            or
+              max by (server_id, server_name) (upsSmartOutputLoad{job="unidash_snmp"})
+            or
+              max by (server_id, server_name) (upsOutputPercentLoad{job="unidash_snmp"})
+          ) > 90
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'UPS overloaded'
+          summary: '{{ $labels.server_name }} load at {{ $value | printf "%.0f" }}%'
+          description: '{{ $labels.server_name }} has carried more than 90% of its rated load for 5 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '90%'
+
+      # A PDU's load is judged against the PDU's own limits, because only
+      # the PDU knows the breaker behind it: a 16 A and a 32 A strip read the
+      # same amps very differently. So: a phase or bank APC calls
+      # nearOverload(3) or overload(4); a Raritan inlet above its upper
+      # warning; a ServerTech Sentry3 feed at loadHigh(4) or overLoad(5), a
+      # Sentry4 line at highWarning(16) or highAlarm(17) or past 80% of its
+      # capacity (the column is tenths of a percent - the 80% a continuous
+      # load is held to); a Liebert line at 80% of its alarm threshold.
+      # InfraPower reports no limits, and is not judged. The value is how
+      # many phases, banks, inlets or lines are high.
+      - alert: PDULoadHigh
+        expr: |
+          count by (server_id, server_name) (
+              rPDU2PhaseStatusLoadState{job="unidash_snmp"} >= 3
+            or
+              rPDU2BankStatusLoadState{job="unidash_snmp", rPDU2BankStatusLoadState=~"nearOverload|overload"} == 1
+            or
+              measurementsInletSensorState{job="unidash_snmp", sensorType="rmsCurrent", measurementsInletSensorState=~"aboveUpperWarning|aboveUpperCritical"} == 1
+            or
+              infeedLoadStatus{job="unidash_snmp"} == 4 or infeedLoadStatus{job="unidash_snmp"} == 5
+            or
+              st4LineCurrentStatus{job="unidash_snmp"} == 16 or st4LineCurrentStatus{job="unidash_snmp"} == 17
+            or
+              st4LineCurrentUtilized{job="unidash_snmp"} >= 800
+            or
+              lgpPduPsLineEntryEcUsedBeforeAlarm{job="unidash_snmp"} >= 80
+          )
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'PDU load high'
+          summary: '{{ $labels.server_name }} load is high'
+          description: '{{ $labels.server_name }} has reported a phase, bank, inlet or line above its own load warning for 5 minutes.'
+
+      # Temperature, per sensor, in degrees Celsius: AKCP sensorProbe (in
+      # the unit the probe is set to), APC NetBotz, APC's own probes (a rack
+      # PDU's, a management card's), and ENTITY-SENSOR-MIB for a device none
+      # of them answers for - celsius(8) readings of ok(1) sensors, scaled
+      # by 10^(3 x (scale - 9)) and their decimal places. 32 is the top of
+      # ASHRAE's allowable range for class A1 equipment (the recommended
+      # range ends at 27); ten minutes, so a door left open does not page.
+      - alert: SensorTemperatureHigh
+        expr: |
+          max by (server_id, server_name, sensor) (
+              label_replace(
+                (
+                    sensorProbeTempDegree{job="unidash_snmp"} + 0 and on (instance, sensorProbeTempIndex) sensorProbeTempDegreeType == 1
+                  or
+                    (sensorProbeTempDegree{job="unidash_snmp"} - 32) * 5 / 9 and on (instance, sensorProbeTempIndex) sensorProbeTempDegreeType == 0
+                ) and on (instance, sensorProbeTempIndex) sensorProbeTempOnline == 1,
+                "sensor", "$1", "sensorProbeTempDescription", "(.+)")
+            or
+              label_replace(tempSensorValue{job="unidash_snmp"}, "sensor", "$1", "tempSensorLabel", "(.+)")
+            or
+              label_replace(
+                (rPDU2SensorTempHumidityStatusTempC{job="unidash_snmp"} / 10
+                  and on (instance, rPDU2SensorTempHumidityStatusIndex) rPDU2SensorTempHumidityStatusTempStatus != 1)
+                * on (instance, rPDU2SensorTempHumidityStatusIndex) group_left (rPDU2SensorTempHumidityStatusName) rPDU2SensorTempHumidityStatusName,
+                "sensor", "$1", "rPDU2SensorTempHumidityStatusName", "(.+)")
+            or
+              label_replace(
+                (
+                  (
+                      iemStatusProbeCurrentTemp{job="unidash_snmp"} + 0 and on (instance, iemStatusProbeNumber) iemStatusProbeTempUnits == 1
+                    or
+                      (iemStatusProbeCurrentTemp{job="unidash_snmp"} - 32) * 5 / 9 and on (instance, iemStatusProbeNumber) iemStatusProbeTempUnits == 2
+                  ) and on (instance, iemStatusProbeNumber) iemStatusProbeStatus == 2
+                )
+                * on (instance, iemStatusProbeNumber) group_left (iemStatusProbeName) iemStatusProbeName,
+                "sensor", "$1", "iemStatusProbeName", "(.+)")
+            or
+              label_replace(
+                entPhySensorValue{job="unidash_snmp", entPhySensorType="8"}
+                  * on (instance, entPhysicalIndex) group_left () (10 ^ (3 * (entPhySensorScale - 9) - clamp_min(entPhySensorPrecision, 0)))
+                  and on (instance, entPhysicalIndex) entPhySensorOperStatus == 1,
+                "sensor", "$1", "entPhysicalName", "(.+)")
+          ) > 32
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Temperature high'
+          summary: '{{ $labels.server_name }} {{ $labels.sensor }} at {{ $value | printf "%.1f" }}°C'
+          description: '{{ $labels.sensor }} on {{ $labels.server_name }} has read above 32°C for 10 minutes.'
+          value: '{{ $value | printf "%.1f" }}°C'
+          threshold: '32°C'
+
+      # Relative humidity, per sensor, outside 20-80%: below 20 static
+      # discharge becomes the risk, above 80 condensation (ASHRAE's
+      # allowable range for class A1 is 8-80%; the low end is raised here
+      # because a room that dry is already a problem for people and tape).
+      # A management card's temperature-only probe reports 0% and is left
+      # out, as are sensors ENTITY-SENSOR-MIB does not call ok.
+      - alert: SensorHumidityOutOfRange
+        expr: |
+          (
+            max by (server_id, server_name, sensor) (
+                label_replace(
+                  sensorProbeHumidityPercent{job="unidash_snmp"} and on (instance, sensorProbeHumidityIndex) sensorProbeHumidityOnline == 1,
+                  "sensor", "$1", "sensorProbeHumidityDescription", "(.+)")
+              or
+                label_replace(humiSensorValue{job="unidash_snmp"}, "sensor", "$1", "humiSensorLabel", "(.+)")
+              or
+                label_replace(
+                  (rPDU2SensorTempHumidityStatusRelativeHumidity{job="unidash_snmp"}
+                    and on (instance, rPDU2SensorTempHumidityStatusIndex) rPDU2SensorTempHumidityStatusHumidityStatus != 1)
+                  * on (instance, rPDU2SensorTempHumidityStatusIndex) group_left (rPDU2SensorTempHumidityStatusName) rPDU2SensorTempHumidityStatusName,
+                  "sensor", "$1", "rPDU2SensorTempHumidityStatusName", "(.+)")
+              or
+                label_replace(
+                  (iemStatusProbeCurrentHumid{job="unidash_snmp"} > 0 and on (instance, iemStatusProbeNumber) iemStatusProbeStatus == 2)
+                  * on (instance, iemStatusProbeNumber) group_left (iemStatusProbeName) iemStatusProbeName,
+                  "sensor", "$1", "iemStatusProbeName", "(.+)")
+              or
+                label_replace(
+                  entPhySensorValue{job="unidash_snmp", entPhySensorType="9"}
+                    * on (instance, entPhysicalIndex) group_left () (10 ^ (3 * (entPhySensorScale - 9) - clamp_min(entPhySensorPrecision, 0)))
+                    and on (instance, entPhysicalIndex) entPhySensorOperStatus == 1,
+                  "sensor", "$1", "entPhysicalName", "(.+)")
+            ) < 20
+            or
+            max by (server_id, server_name, sensor) (
+                label_replace(
+                  sensorProbeHumidityPercent{job="unidash_snmp"} and on (instance, sensorProbeHumidityIndex) sensorProbeHumidityOnline == 1,
+                  "sensor", "$1", "sensorProbeHumidityDescription", "(.+)")
+              or
+                label_replace(humiSensorValue{job="unidash_snmp"}, "sensor", "$1", "humiSensorLabel", "(.+)")
+              or
+                label_replace(
+                  (rPDU2SensorTempHumidityStatusRelativeHumidity{job="unidash_snmp"}
+                    and on (instance, rPDU2SensorTempHumidityStatusIndex) rPDU2SensorTempHumidityStatusHumidityStatus != 1)
+                  * on (instance, rPDU2SensorTempHumidityStatusIndex) group_left (rPDU2SensorTempHumidityStatusName) rPDU2SensorTempHumidityStatusName,
+                  "sensor", "$1", "rPDU2SensorTempHumidityStatusName", "(.+)")
+              or
+                label_replace(
+                  (iemStatusProbeCurrentHumid{job="unidash_snmp"} > 0 and on (instance, iemStatusProbeNumber) iemStatusProbeStatus == 2)
+                  * on (instance, iemStatusProbeNumber) group_left (iemStatusProbeName) iemStatusProbeName,
+                  "sensor", "$1", "iemStatusProbeName", "(.+)")
+              or
+                label_replace(
+                  entPhySensorValue{job="unidash_snmp", entPhySensorType="9"}
+                    * on (instance, entPhysicalIndex) group_left () (10 ^ (3 * (entPhySensorScale - 9) - clamp_min(entPhySensorPrecision, 0)))
+                    and on (instance, entPhysicalIndex) entPhySensorOperStatus == 1,
+                  "sensor", "$1", "entPhysicalName", "(.+)")
+            ) > 80
+          )
+          and on (server_id) unidash_active
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Humidity out of range'
+          summary: '{{ $labels.server_name }} {{ $labels.sensor }} at {{ $value | printf "%.0f" }}% RH'
+          description: '{{ $labels.sensor }} on {{ $labels.server_name }} has read outside 20-80% relative humidity for 15 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '20-80%'
+
+      # A NAS volume at 90%: the servers' disk line (thresholds.py, general
+      # role's warning is 85, critical 95) sits either side; 90 is where a
+      # share starts refusing the next night's backup. Synology's RAID
+      # groups, ReadyNAS volumes, or HOST-RESOURCES-MIB's fixed disks for a
+      # NAS that answers neither - both sides of the ratio from the same
+      # alternative, so a volume is never divided by another's size.
+      - alert: NASVolumeFull
+        expr: |
+          max by (server_id, server_name, volume) (
+              label_replace(
+                100 * (raidTotalSize{job="unidash_snmp"} - on (instance, raidIndex) group_left () raidFreeSize) / on (instance, raidIndex) group_left () raidTotalSize,
+                "volume", "$1", "raidName", "(.+)")
+            or
+              label_replace(
+                (100 * (volumeSize{job="unidash_snmp"} - on (instance, volumeNumber) group_left () volumeFreeSpace) / on (instance, volumeNumber) group_left () volumeSize)
+                * on (instance, volumeNumber) group_left (volumeName) volumeName,
+                "volume", "$1", "volumeName", "(.+)")
+            or
+              (
+                label_replace(
+                  100 * hrStorageUsed{job="unidash_snmp", hrStorageType="1.3.6.1.2.1.25.2.1.4"} / on (instance, hrStorageIndex) group_left () (hrStorageSize > 0),
+                  "volume", "$1", "hrStorageDescr", "(.+)")
+                unless on (server_id) (raidTotalSize{job="unidash_snmp"} or volumeSize{job="unidash_snmp"})
+                and on (server_id) up{job="unidash_snmp", device_type="nas"}
+              )
+          ) > 90
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'NAS volume full'
+          summary: '{{ $labels.server_name }} {{ $labels.volume }} at {{ $value | printf "%.0f" }}%'
+          description: '{{ $labels.volume }} on {{ $labels.server_name }} has been more than 90% full for 10 minutes.'
+          value: '{{ $value | printf "%.0f" }}%'
+          threshold: '90%'
+
+  # ---------------------------------------------------------------------------
+  # The monitoring stack watching itself
+  # ---------------------------------------------------------------------------
+  # Everything above is about the fleet. These are about the thing that is
+  # supposed to tell you about the fleet: if Alertmanager cannot deliver, if a
+  # rule cannot evaluate, or if last night's backup did not happen, nothing
+  # above will say so - an alerting system fails silent by default. None of
+  # these carries a server_id, so none is scoped to a domain: they are
+  # admin-facing by nature. (The one exception is PrometheusScrapeNearTimeout
+  # about a fleet machine, which carries that machine's labels.)
+  - name: unidash-stack
+    rules:
+      # Always firing, on purpose, and dropped by Alertmanager (the `null`
+      # receiver). It shows on the dashboard that the rule pipeline is
+      # evaluating. It is NOT sent to an outside dead man's switch: this
+      # deployment connects to no third-party service. The stack instead
+      # reports its own downtime once it is back - UniDashWasDown, below.
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: 'Alerting pipeline heartbeat - always firing'
+          description: 'Should always be firing. If it is missing from the Active alerts panel, Prometheus is not evaluating rules.'
+
+      # The stack's own processes. Prometheus scraping itself is not here: a
+      # Prometheus that is down cannot evaluate a rule about being down - that
+      # window is reported afterwards by UniDashWasDown. unidash_web is the web
+      # front's internal status port (not published), so this also catches
+      # nginx gone while the API is fine. snmp_exporter is the exporter's own
+      # /metrics: with it gone every network device reads down, and this says
+      # why. unidash_events is the events receiver: with it gone the devices'
+      # traps and syslog go unheard, and NetworkPortFlapping cannot fire.
+      - alert: PrometheusTargetMissing
+        expr: up{job=~"alertmanager|unidash_api|unidash_web|snmp_exporter|unidash_events"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.job }} is not answering Prometheus'
+          description: 'Prometheus has failed to scrape {{ $labels.job }} at {{ $labels.instance }} for 5 minutes. For unidash_api, a 403 means the metrics token (prometheus/metrics_token in the settings volume) does not match the API''s.'
+
+      # A crash loop: a service that keeps coming back up, so it is never
+      # down for the five minutes PrometheusTargetMissing waits, and never
+      # right either. Counted from each process's start time: Prometheus and
+      # Alertmanager publish process_start_time_seconds themselves, the API
+      # and the web front publish it under the same name (observability.py,
+      # web-status.sh), and the scheduler, which nothing scrapes, puts its
+      # start in the status file the API publishes.
+      #
+      # Counted as drops in the UPTIME (time() - start time), not as changes
+      # of the start time. Prometheus and Alertmanager derive theirs from the
+      # kernel's boot time, which under Docker Desktop drifts back a second
+      # every three or four hours; changes() counted each drift as a restart.
+      # A drift makes the uptime jump by a second; only a restart makes it
+      # fall. The 30s step is the scrape interval.
+      #
+      # More than two: a deploy recreates each container once (`docker compose
+      # up -d`), so one deploy is one restart and two in the hour is still a
+      # person at work. Three is a loop - or a very busy hour of deploys, which
+      # the description says.
+      #
+      # Labelled by compose service (api, web, ...), not scrape job
+      # (unidash_api, ...), so the commands in the description work as given.
+      - alert: UniDashServiceRestarting
+        expr: |
+          sum by (service) (label_replace(
+            resets((time() - process_start_time_seconds{job=~"prometheus|alertmanager|unidash_api|unidash_web"})[1h:30s]),
+            "service", "$1", "job", "(?:unidash_)?(.*)")) > 2
+          or
+          label_replace(sum(resets((time() - unidash_backup_scheduler_started_timestamp_seconds)[1h:30s])),
+            "service", "scheduler", "", "") > 2
+        labels:
+          severity: warning
+        annotations:
+          title: 'Service restarting'
+          summary: '{{ $labels.service }} restarted {{ $value }} times in the last hour'
+          description: 'The {{ $labels.service }} service has restarted {{ $value }} times in the last hour. A deploy restarts each service once; more than that is usually a crash loop - a bad setting, its memory limit (OPERATIONS.md, "Disk, CPU, memory", says how to tell) or something it cannot reach. `docker compose ps {{ $labels.service }}` and `docker compose logs --since 1h {{ $labels.service }}` show why.'
+          value: '{{ $value }} restarts'
+          threshold: '2 an hour'
+
+      # Alertmanager tried to deliver and the receiver refused or was
+      # unreachable - for us, almost always the Cliq relay: a wrong webhook
+      # token, or the API down. The alert itself may not get through for the
+      # same reason; it is still on the dashboard's Active alerts panel.
+      - alert: AlertmanagerNotificationsFailing
+        expr: sum by (integration) (rate(alertmanager_notifications_failed_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Alertmanager cannot deliver {{ $labels.integration }} notifications'
+          description: 'Notifications through {{ $labels.integration }} have been failing for 10 minutes. Check the webhook token (alertmanager/webhook_token in the settings volume; `docker compose run --rm settings rotate webhook-token` resets both sides) and `docker compose logs alertmanager`.'
+
+      # A rule that errors evaluates to nothing, which looks exactly like a
+      # rule with nothing to report.
+      - alert: PrometheusRuleEvaluationFailures
+        expr: sum by (rule_group) (increase(prometheus_rule_evaluation_failures_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Rules in {{ $labels.rule_group }} are failing to evaluate'
+          description: 'Some alert or recording rules have failed to evaluate for 5 minutes, so the alerts they define cannot fire. See `docker compose logs prometheus`.'
+
+      # ---- Prometheus and Alertmanager themselves ---------------------------
+      # The standard health rules, less the two above (rule evaluation,
+      # Alertmanager's own delivery), which already exist. Each is a way for
+      # the pipeline to fail while every process is still up and answering.
+      #
+      # A reload that failed keeps the OLD configuration running: nothing
+      # breaks visibly, and the change somebody made is simply not in force.
+      # Both configurations are baked into their images, so this is rare -
+      # a SIGHUP after a hand edit inside a container - and never silent.
+      - alert: PrometheusConfigReloadFailed
+        expr: prometheus_config_last_reload_successful{job="prometheus"} == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Prometheus config not loaded'
+          summary: 'Prometheus failed to load its configuration and is running the previous one'
+          description: 'The last configuration reload failed, so Prometheus is still running the configuration it had before. `docker compose logs prometheus` says what it could not parse; `promtool check config` on the file reproduces it.'
+
+      - alert: AlertmanagerConfigReloadFailed
+        expr: alertmanager_config_last_reload_successful{job="alertmanager"} == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Alertmanager config not loaded'
+          summary: 'Alertmanager failed to load its configuration and is running the previous one'
+          description: 'The last configuration reload failed, so Alertmanager is still routing with the configuration it had before. `docker compose logs alertmanager` says why; `amtool check-config` on the file reproduces it.'
+
+      # A compaction that fails leaves the uncompacted blocks behind: the
+      # database grows faster than its retention allows, and a failure that
+      # repeats is usually a disk full or a corrupt block. Three hours, because
+      # compactions run about every two.
+      - alert: PrometheusTSDBCompactionsFailing
+        expr: increase(prometheus_tsdb_compactions_failed_total{job="prometheus"}[3h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          title: 'Prometheus compactions failing'
+          summary: 'Prometheus compactions are failing ({{ $value | printf "%.0f" }} in the last 3 hours)'
+          description: 'Prometheus could not compact its database; it grows past what retention (PROM_RETENTION) allows until this is fixed. `docker compose logs prometheus | grep -i compact` has the error - most often the disk is full (`UniDashHostDiskFull`) or a block is damaged.'
+          value: '{{ $value | printf "%.0f" }}'
+          threshold: '0'
+
+      # Prometheus evaluates the rules and hands firing alerts to
+      # Alertmanager. If that hand-off fails nothing reaches Cliq, whatever
+      # fires; the Active alerts panel, which reads Prometheus, still shows
+      # this. Critical for that reason, like AlertmanagerNotificationsFailing.
+      - alert: PrometheusAlertmanagerUnreachable
+        expr: sum by (alertmanager) (rate(prometheus_notifications_errors_total{job="prometheus"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          title: 'Prometheus cannot reach Alertmanager'
+          summary: 'Prometheus cannot hand alerts to Alertmanager'
+          description: 'Sending alerts to {{ $labels.alertmanager }} has been failing for 10 minutes, so no alert is being delivered. Check `docker compose ps alertmanager` and `docker compose logs prometheus | grep -i notif`.'
+
+      # Alerts thrown away without a send error behind them: the queue
+      # overflowed (a storm of alerts faster than Alertmanager took them).
+      # A failed send drops alerts too, but that is the rule above's to say.
+      - alert: PrometheusNotificationsDropped
+        expr: |
+          sum by (alertmanager) (increase(prometheus_notifications_dropped_total{job="prometheus"}[10m])) > 0
+          unless on (alertmanager) sum by (alertmanager) (increase(prometheus_notifications_errors_total{job="prometheus"}[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          title: 'Alerts dropped'
+          summary: 'Prometheus dropped {{ $value | printf "%.0f" }} alerts in the last 10 minutes'
+          description: 'Prometheus threw away alerts meant for {{ $labels.alertmanager }} without a send error: its notification queue overflowed. Some alerts in that window were never delivered; the Active alerts panel shows what is firing now.'
+          value: '{{ $value | printf "%.0f" }}'
+          threshold: '0'
+
+      # A target that answers, but only just inside scrape_timeout (10s in
+      # prometheus.yml - keep the 8 here at 80% of it). One more slow reply
+      # and the scrape fails, which reads as the machine going down. The
+      # minimum over 15 minutes, not the latest: a scrape in flight while
+      # the host sleeps is timed at the whole nap (production has single
+      # scrapes of 58s), and one of those is not a slow target. Answering at
+      # least once in the window keeps a target that is simply down to
+      # ServerDown / PrometheusTargetMissing. This one carries the target's
+      # labels, so for a fleet machine it has a server_id and is scoped to
+      # its domain like the host rules; inactive machines are left out.
+      - alert: PrometheusScrapeNearTimeout
+        expr: |
+          min_over_time(scrape_duration_seconds[15m]) > 8
+          and on (job, instance) max_over_time(up[15m]) == 1
+          unless on (job, instance) up{server_state="inactive"}
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Scrape near its timeout'
+          summary: '{{ $labels.server_name }} ({{ $labels.instance }}) takes {{ $value | printf "%.1f" }}s to scrape'
+          description: 'Every scrape of {{ $labels.instance }} ({{ $labels.job }}) for 15 minutes has taken over 8 seconds, against a 10-second timeout; a little slower and its metrics stop. For a fleet machine the exporter is doing too much (on Windows, usually the process and service collectors) or the machine is starved of CPU.'
+          value: '{{ $value | printf "%.1f" }}s'
+          threshold: '8s'
+
+      # ---- Backups ---------------------------------------------------------
+      # From the scheduler's status file, published by the API (task="backup"
+      # or task="drill"). The series exists only where a scheduler is
+      # configured, so a development checkout never fires these.
+      #
+      # 26 hours for a daily job: one missed run, plus slack for a slow one.
+      # This is also what catches the scheduler itself being dead - a stopped
+      # container records no failure, it simply stops recording.
+      #
+      # The second arm is the status file missing altogether (deleted, the
+      # opsstatus volume replaced, the scheduler never started): then there is
+      # no series to be old, and the first arm alone would stay silent for
+      # ever. Gated on unidash_backup_status_configured, which the API
+      # publishes only when it has been told where the file is, so a checkout
+      # without a scheduler still never fires this.
+      - alert: BackupStale
+        expr: |
+          time() - unidash_backup_last_success_timestamp_seconds{task="backup"} > 26 * 3600
+          or on() (absent(unidash_backup_last_success_timestamp_seconds{task="backup"})
+                   and on() unidash_backup_status_configured == 1)
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No successful backup in over 26 hours'
+          description: 'The last verified backup is older than 26 hours, or the scheduler''s status file (/ops/status.json) is missing. Check `docker compose ps scheduler`, `docker compose exec scheduler python deploy/scheduler.py --show` and `docker compose logs scheduler`.'
+
+      # The scheduler rewrites its status file every minute. This catches it
+      # dead before it ever ran anything - a fresh install whose scheduler
+      # never started has no last-success time for BackupStale to judge.
+      - alert: BackupSchedulerDown
+        expr: time() - unidash_backup_scheduler_heartbeat_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The backup scheduler has stopped'
+          description: 'The scheduler has not updated its status file for over 10 minutes, so no backup or drill will run. Check `docker compose ps scheduler`.'
+
+      # Weekly job: eight days.
+      - alert: RestoreDrillStale
+        expr: time() - unidash_backup_last_success_timestamp_seconds{task="drill"} > 8 * 24 * 3600
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'No successful restore drill in over 8 days'
+          description: 'Nothing has proved in over a week that the backups restore. Run `docker compose run --rm drill` and read what it says.'
+
+      # Monthly job, on the first Sunday: two such days can be five weeks
+      # apart, so 40 days is one missed rehearsal plus slack. A rehearsal
+      # that has never passed has a last success of 0 and fires here too.
+      - alert: RestoreRehearsalStale
+        expr: time() - unidash_backup_last_success_timestamp_seconds{task="rehearsal"} > 40 * 24 * 3600
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'No successful restore rehearsal in over 40 days'
+          description: 'Nothing has proved in over a month that UniDash itself comes back from its backups - settings, inventory and database together, with the API started on them. Run `docker compose run --rm rehearsal` and read what it says.'
+
+      # The most recent run failed. Exit 3 on a backup means the local copy is
+      # fine and the copy to the network share failed; 2 on a drill means it
+      # could not run at all (no backup, no credential) - both are failures
+      # somebody has to act on, so both fire. The rehearsal has its own rule
+      # below, with its own advice.
+      - alert: BackupFailed
+        expr: unidash_backup_last_exit_code{task!="rehearsal"} != 0
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The last {{ $labels.task }} failed (exit {{ $value }})'
+          description: 'The most recent scheduled {{ $labels.task }} exited {{ $value }}. The reason is in `docker compose logs scheduler`; exit 3 on a backup means the network-share copy failed.'
+
+      # The dump restores (the drill says so) but UniDash does not come back
+      # from the run as a whole: the settings did not open, the API did not
+      # start on the restored database, or it served a different inventory or
+      # other accounts than the backup holds. Exit 2 is "not run" - no
+      # backup, no superuser credential, no key for encrypted settings -
+      # which is just as much somebody's to fix.
+      - alert: RestoreRehearsalFailed
+        expr: unidash_backup_last_exit_code{task="rehearsal"} != 0
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The last restore rehearsal failed (exit {{ $value }})'
+          description: 'The monthly rehearsal could not bring UniDash back from the newest backup (exit {{ $value }}; 2 means it could not run at all). Its reason is in the stack popover''s Backups block and in `docker compose exec scheduler python deploy/scheduler.py --show` (last_reason); run `docker compose run --rm rehearsal` to see every step.'
+
+      # The newest good backup has no Prometheus history, or no Alertmanager
+      # state: the part failed (Prometheus down or refusing the snapshot, a
+      # volume not mounted) and the run went ahead without it, as it should -
+      # the database is what must not wait. Restoring that run would bring the
+      # fleet back with empty charts, or every silence gone. Published only
+      # where the stack asks for the history, so a checkout never fires it.
+      # No `for`: the figure changes once a night. `part` names which half,
+      # for the message.
+      - alert: BackupHistoryMissing
+        expr: |
+          label_replace(unidash_backup_last_tsdb_ok{task="backup"} == 0,
+                        "part", "Prometheus history", "", "")
+          or label_replace(unidash_backup_last_alertmanager_ok{task="backup"} == 0,
+                           "part", "Alertmanager silences", "", "")
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The last backup has no {{ $labels.part }}'
+          description: 'The newest good backup was taken without part of its history; the database, inventory and settings in it are fine. `docker compose exec scheduler python deploy/scheduler.py --show` has the reason (last_tsdb_error / last_alertmanager_error); `docker compose run --rm backup` takes another once it is fixed.'
+
+      # A backup that verifies can still be a backup of far less than there
+      # was: most of the data deleted, or a dump of the wrong database.
+      # `pg_restore --list` parses either happily. Half the previous good
+      # dump is well outside a night's normal change - the audit log's 90-day
+      # pruning trims a little at a time - and a size is the one sign of it
+      # that needs no restore to see. The scheduler measures each good run
+      # and keeps the dump size before it (deploy/scheduler.py, "Sizes"); a
+      # failed backup changes neither, so this compares the last two good
+      # runs. No `for`: the figures change once a night. It stays until the
+      # next good backup, which then compares against this smaller one - so
+      # if the drop was right (data removed on purpose), it clears itself.
+      - alert: BackupShrank
+        expr: |
+          unidash_backup_last_database_bytes{task="backup"}
+            < 0.5 * unidash_backup_previous_database_bytes{task="backup"}
+        labels:
+          severity: warning
+        annotations:
+          title: 'Backup shrank'
+          summary: 'The last backup''s database dump is {{ $value | humanize1024 }}B, under half the one before'
+          description: 'The newest good backup''s database dump is {{ $value | humanize1024 }}B; the one before it was {{ with query "unidash_backup_previous_database_bytes{task=''backup''}" }}{{ . | first | value | humanize1024 }}B{{ end }}. Either that much was deleted, or the dump is missing data. Check the audit log for mass deletions (`/api/audit`), and run `docker compose run --rm drill`, which compares the restored row counts with the live database.'
+          value: '{{ $value | humanize1024 }}B'
+          threshold: '{{ with query "unidash_backup_previous_database_bytes{task=''backup''} / 2" }}{{ . | first | value | humanize1024 }}B{{ end }}'
+
+      # ---- The stack's own downtime ----------------------------------------
+      # Nothing can send an alert while the stack is not running, and this
+      # deployment uses no outside dead man's switch. So the stack says it
+      # afterwards: the scheduler records any gap of more than five minutes in
+      # its heartbeat (host off or asleep, Docker stopped), the API publishes
+      # the last one, and this fires for 30 minutes after it ended - one chat
+      # message naming the window in which no other alert could be sent.
+      - alert: UniDashWasDown
+        expr: |
+          unidash_downtime_last_info
+          and on() (time() - unidash_downtime_last_end_timestamp_seconds < 1800)
+        labels:
+          severity: warning
+        annotations:
+          summary: 'UniDash was not running from {{ $labels.start }} to {{ $labels.end }}'
+          description: 'UniDash was not running from {{ $labels.start }} to {{ $labels.end }} ({{ with query "unidash_downtime_last_duration_seconds" }}{{ . | first | value | humanizeDuration }}{{ end }}). Alerts that would have fired in that window were not sent; check the dashboard for anything still firing. `docker compose exec scheduler python deploy/scheduler.py --show` lists recent downtimes.'
+
+      # ---- The outside check -------------------------------------------------
+      # UniDashWasDown reports an outage afterwards; an outside watcher - a
+      # monitored machine whose agent checks /api/health from outside and
+      # tells Cliq directly (agent/README.md, --watch-webhook) - is the
+      # only thing that reports one while it lasts. So a watcher that has
+      # itself gone quiet is worth hearing about before the outage it would
+      # have caught. The API publishes when each last announced as one
+      # (observability.WatcherCollector). Agents announce every five minutes:
+      # ten without one is at least one heartbeat missed, and the `for` rides
+      # out the one after a reboot. A watcher not heard for a week is taken as
+      # retired and dropped; switching it off on the host makes the API forget
+      # it at once.
+      - alert: OutsideWatcherSilent
+        expr: |
+          time() - unidash_outside_watcher_seen_timestamp_seconds > 600
+          and time() - unidash_outside_watcher_seen_timestamp_seconds < 7 * 86400
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Outside watcher silent'
+          summary: 'The outside watcher on {{ $labels.server_name }} has not been heard for {{ $value | humanizeDuration }}'
+          description: 'The agent on {{ $labels.server_name }} watches UniDash from outside and tells Cliq when it stops answering, and it has not announced for {{ $value | humanizeDuration }}. Until it is back, nothing would report UniDash itself being down. Check that the machine is on and on a network that can reach UniDash, and that its agent runs (Windows: the "UniDash agent" task; Linux: `journalctl -u unidash-agent`).'
+          value: '{{ $value | humanizeDuration }}'
+          threshold: '10m'
+
+      # ---- The API's own resources -------------------------------------------
+      # The database behind the API. While it is down the API serves from its
+      # read-only mirror (the "degraded" banner) - fine for a minute, not for
+      # a day: nothing can be changed, and the audit log is not written.
+      - alert: UniDashDatabaseDown
+        expr: unidash_database_up == 0 and on() unidash_database_configured == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The UniDash API cannot reach its database'
+          description: 'The API has been unable to query PostgreSQL for 5 minutes and is running degraded (read-only). Check `docker compose ps postgres` and `docker compose logs postgres`; /api/health shows the error.'
+
+      # The API answering, but badly. From its own request metrics
+      # (observability.py): unidash_api_requests_total{method,route,status}
+      # and the unidash_api_request_duration_seconds histogram.
+      #
+      # Both are gated on at least 0.1 requests a second (one every ten
+      # seconds) outside the excluded routes. The healthcheck and
+      # Prometheus's scrape alone make about 0.065 a second, so an API nobody
+      # is using stays under the gate: one stray error, or one slow request,
+      # among forty is not a rate of anything. An open dashboard polls well
+      # above it.
+      #
+      # Errors leave out the Cliq relay (/api/notify/cliq): its 502 means Cliq
+      # refused or could not be reached, which is UniDashNotificationsFailing's
+      # to say. In production's last week those 502s were every 5xx the API
+      # returned.
+      - alert: UniDashAPIErrors
+        expr: |
+          (
+            sum(rate(unidash_api_requests_total{status=~"5..", route!="/api/notify/cliq"}[10m]))
+            / sum(rate(unidash_api_requests_total{route!="/api/notify/cliq"}[10m]))
+          ) > 0.05
+          and on() sum(rate(unidash_api_requests_total{route!="/api/notify/cliq"}[10m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'API errors'
+          summary: 'The UniDash API is failing {{ $value | humanizePercentage }} of requests'
+          description: 'More than 5% of the API''s requests over the last 10 minutes ended in a 5xx. `docker compose logs --since 15m api | grep -E "ERROR|WARNING"` has the reasons; /api/performance (admin) lists the recent requests by route with their errors.'
+          value: '{{ $value | humanizePercentage }}'
+          threshold: '5%'
+
+      # p95 over every route but the ones that are slow on purpose:
+      # - sign-in, password change, first-admin setup and the account routes,
+      #   which hash a password with argon2 (64 MiB and most of a second, by
+      #   design - login's own p95 is 1.7s in production);
+      # - the Cliq relay, which waits on Cliq;
+      # - /api/scan, which probes a whole subnet and takes seconds by design.
+      # Nothing streams or long-polls. `for: 15m`: the host sleeping stretches
+      # whatever was in flight, and in two days of production one ten-minute
+      # stretch sat just over the line (1.07s) and no fifteen-minute one did.
+      - alert: UniDashAPISlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(unidash_api_request_duration_seconds_bucket{route!~"/api/auth/(login|password|setup)|/api/users.*|/api/notify/cliq|/api/scan"}[10m]))) > 1
+          and on() sum(rate(unidash_api_request_duration_seconds_count{route!~"/api/auth/(login|password|setup)|/api/users.*|/api/notify/cliq|/api/scan"}[10m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          title: 'API slow'
+          summary: 'The UniDash API''s p95 response time is {{ $value | printf "%.1f" }}s'
+          description: 'The 95th percentile of API response times over the last 10 minutes has been above 1 second for 15 minutes (sign-in, the account routes, the Cliq relay and the network scan are left out: they are slow on purpose). /api/performance (admin) names the slowest routes and requests; each request id leads to its lines in `docker compose logs api`.'
+          value: '{{ $value | printf "%.1f" }}s'
+          threshold: '1s'
+
+      # The dashboard failing in people's browsers: a panel that threw while
+      # it drew, an exception or a promise nothing caught, as each browser
+      # reported it (app/api/client_errors.py). One now and then is somebody's
+      # extension or a tab left open across a deploy; more than twenty in an
+      # hour is the page itself. The API takes ten a minute from one address
+      # and the dashboard sends a repeated message once a minute, so twenty
+      # is several failures or several people, not one page stuck in a loop.
+      - alert: UniDashClientErrors
+        expr: sum(increase(unidash_client_errors_total[1h])) > 20
+        labels:
+          severity: warning
+        annotations:
+          title: 'Browser errors'
+          summary: 'The dashboard reported {{ $value | printf "%.0f" }} errors from browsers in the last hour'
+          description: 'Browsers showing the dashboard reported {{ $value | printf "%.0f" }} errors in the last hour: panels that failed to draw, or exceptions nothing caught. The stack popover''s "Browser errors" row lists the last 50 with their pages and messages; `docker compose logs --since 1h api | grep "browser error"` has every one.'
+          value: '{{ $value | printf "%.0f" }}'
+          threshold: '20 an hour'
+
+      # What the database is doing, from the API's own connection
+      # (db.metrics): published only while it is up, so these never fire
+      # beside UniDashDatabaseDown. unidash_database_size_bytes is published
+      # too, with no rule: the host disk rules below are what a growing
+      # database runs into.
+      #
+      # A transaction left open - a session "idle in transaction", a job
+      # stuck half-way - holds back vacuum and can hold the locks every write
+      # then queues behind. The nightly pg_dump holds one for the length of
+      # the dump, which is seconds; ten minutes is something stuck.
+      - alert: UniDashDatabaseLongTransaction
+        expr: unidash_database_oldest_transaction_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Long transaction'
+          summary: 'A transaction on the UniDash database has been open for {{ $value | humanizeDuration }}'
+          description: 'The oldest open transaction on the UniDash database is {{ $value | humanizeDuration }} old. It holds back vacuum and may hold locks that writes wait behind. In a psql prompt (OPERATIONS.md, "The database"), `SELECT pid, usename, state, now() - xact_start AS age, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start;` names it and `SELECT pg_terminate_backend(<pid>);` ends it.'
+          value: '{{ $value | humanizeDuration }}'
+          threshold: '10m'
+
+      # Postgres resolves a deadlock by cancelling one of the two
+      # transactions, so each one is a write that failed. Any is worth a look:
+      # this application takes its locks in one order and should have none.
+      - alert: UniDashDatabaseDeadlocks
+        expr: increase(unidash_database_deadlocks_total[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          title: 'Database deadlocks'
+          summary: 'The UniDash database had {{ $value | printf "%.0f" }} deadlocks in the last hour'
+          description: 'Postgres cancelled a transaction to break a deadlock {{ $value | printf "%.0f" }} times in the last hour; each was a write that failed. `docker compose logs postgres | grep -A5 deadlock` shows the two statements.'
+          value: '{{ $value | printf "%.0f" }}'
+          threshold: '0'
+
+      # The API holds one connection and the backup one more; running out
+      # means something is leaking them, and the next one refused may be the
+      # API's own reconnect.
+      - alert: UniDashDatabaseConnectionsHigh
+        expr: unidash_database_connections / unidash_database_max_connections > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Database connections high'
+          summary: 'The UniDash database is using {{ $value | humanizePercentage }} of its connections'
+          description: 'Over 80% of max_connections have been in use for 10 minutes. Something is opening connections and not closing them; `pg_stat_activity` (see UniDashDatabaseLongTransaction) shows who holds them.'
+          value: '{{ $value | humanizePercentage }}'
+          threshold: '80%'
+
+      # The disk the API's container sits on - the disk Docker keeps every
+      # volume on (database, Prometheus, backups). When it fills, Postgres
+      # stops accepting writes and the backup fails; so warn early.
+      - alert: UniDashHostDiskFilling
+        expr: unidash_api_host_disk_percent > 85
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The UniDash host disk is {{ $value | printf "%.0f" }}% full'
+          description: 'The disk Docker keeps the stack''s volumes on is over 85% full. `docker system df -v` shows what is using it; old image tags (`docker image ls unidash-api`) and build cache are the usual candidates.'
+
+      - alert: UniDashHostDiskFull
+        expr: unidash_api_host_disk_percent > 95
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The UniDash host disk is {{ $value | printf "%.0f" }}% full'
+          description: 'The disk Docker keeps the stack''s volumes on is over 95% full; the database and the backups fail when it fills. Free space now: `docker system df -v`, `docker image prune`, `docker builder prune`.'
+
+      # ---- The certificate -------------------------------------------------
+      # The expiry of the certificate the web front is SERVING, published by
+      # its status port (web-status.sh, which also says why it is read there
+      # and not by the API). In days: a warning inside 30, critical inside 7
+      # (and once expired, which reads as a negative number of days). The
+      # two ranges do not overlap, so an expiring certificate is one alert at
+      # a time, not a warning under a critical.
+      #
+      # Only source="mounted", the certificate from the settings volume. The
+      # self-signed fallback is made fresh for 30 days on every start of the
+      # web front and warned about in its log each time; it would fire the
+      # warning from its first minute.
+      #
+      # Renewing the certificate in the settings volume is not enough: web
+      # reads it once, at start, so this clears only after `docker compose
+      # restart web` - which is the point at which browsers see it too.
+      - alert: UniDashCertificateExpiring
+        expr: (unidash_tls_certificate_expiry_timestamp_seconds{source="mounted"} - time()) / 86400 < 30 >= 7
+        labels:
+          severity: warning
+        annotations:
+          title: 'Certificate expiring'
+          summary: 'The UniDash certificate expires in {{ $value | printf "%.0f" }} days'
+          description: 'The certificate the web front serves expires {{ with query "unidash_tls_certificate_expiry_timestamp_seconds{source=''mounted''}" }}{{ . | first | value | humanizeTimestamp }}{{ end }}. Renew it (deploy/CERTIFICATE.md), `docker compose run --rm -T settings put web/tls/unidash.crt < fullchain.pem` (and the .key), then `docker compose restart web`.'
+          value: '{{ $value | printf "%.0f" }} days'
+          threshold: '30 days'
+
+      - alert: UniDashCertificateExpiringSoon
+        expr: (unidash_tls_certificate_expiry_timestamp_seconds{source="mounted"} - time()) / 86400 < 7
+        labels:
+          severity: critical
+        annotations:
+          title: 'Certificate about to expire'
+          summary: '{{ if lt $value 0.0 }}The UniDash certificate has expired{{ else }}The UniDash certificate expires in {{ $value | printf "%.1f" }} days{{ end }}'
+          description: 'The certificate the web front serves expires {{ with query "unidash_tls_certificate_expiry_timestamp_seconds{source=''mounted''}" }}{{ . | first | value | humanizeTimestamp }}{{ end }}; once it has, every browser refuses the site. Renew it (deploy/CERTIFICATE.md), `docker compose run --rm -T settings put web/tls/unidash.crt < fullchain.pem` (and the .key), then `docker compose restart web`.'
+          value: '{{ $value | printf "%.1f" }} days'
+          threshold: '7 days'
+
+      # ---- Notifications ---------------------------------------------------
+      # The API's own relay to Cliq failing. Alertmanager's view above sees a
+      # refused webhook; this sees the API accepting the alert and then
+      # failing to hand it on - a revoked Cliq URL, Cliq down.
+      - alert: UniDashNotificationsFailing
+        expr: sum(increase(unidash_notify_failures_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'UniDash cannot relay alerts to Cliq'
+          description: 'The API has failed to forward alerts to Cliq in the last 15 minutes ({{ $value }} failures). Check UNIDASH_CLIQ_WEBHOOK_URL and the API log.'
+
+  # ---------------------------------------------------------------------------
+  # Databases, from inside
+  # ---------------------------------------------------------------------------
+  # The host rules above see a database only as the machine it runs on, and a
+  # database can be locked up, refusing connections or replicating hours
+  # behind while its host's CPU and memory look fine. These read the database
+  # exporters: postgres_exporter and mysqld_exporter (the unidash_db job,
+  # prometheus.yml) and windows_exporter's mssql collector (in the fleet
+  # job's own scrape). Metric names are those of postgres_exporter 0.20.1,
+  # mysqld_exporter 0.20.0 and windows_exporter 0.31.8, which unidash-agent
+  # publishes in their place (agent/db.go, agent/mssql_windows.go).
+  #
+  # Every rule is `and on (server_id) unidash_active`: a database on an
+  # inactive or pending machine is no more an incident than the machine is,
+  # and a database on a machine that is down is ServerDown's to report - one
+  # outage, one page. Every rule folds the machine's addresses away (`max
+  # by`) for the reason the host rules do, and keeps `engine` and `db_name`,
+  # so "orders on dbhost" is one alert whichever address answered. SQL
+  # Server's series have no `engine` label of their own; label_replace gives
+  # them one, so the dashboard and Alertmanager group all three alike.
+  - name: unidash-database
+    rules:
+      # The exporter answering but the database not: pg_up / mysql_up is the
+      # exporter's own verdict on its last connection attempt. Two minutes -
+      # a restart of the database is about that long, and a restart that
+      # takes longer is worth knowing about. The exporter not answering at
+      # all is DatabaseExporterDown below; SQL Server stopped is
+      # WindowsServiceNotRunning (MSSQLSERVER starts automatically), since
+      # the mssql collector reports nothing it could be judged by.
+      - alert: DatabaseDown
+        expr: |
+          max by (server_id, server_name, engine, db_name) (pg_up{job="unidash_db"} or mysql_up{job="unidash_db"}) == 0
+          and on (server_id) unidash_active
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          title: 'Database down'
+          summary: '{{ $labels.server_name }}: {{ $labels.engine }}{{ with $labels.db_name }} ({{ . }}){{ end }} is not accepting connections'
+          description: 'The {{ $labels.engine }} exporter on {{ $labels.server_name }} answers, but has not been able to connect to the database for 2 minutes. The machine itself is up. The exporter''s log (`journalctl -u {{ if eq $labels.engine "mysql" }}mysqld{{ else }}{{ $labels.engine }}{{ end }}_exporter`) says why: refused, authentication failed, or too many connections.'
+
+      # The exporter itself not answering while its machine is: stopped, not
+      # installed, or a firewall between it and Prometheus. Warning, not
+      # critical - the database may well be fine - but every rule below goes
+      # silent with it, so it is not left unsaid.
+      - alert: DatabaseExporterDown
+        expr: |
+          max by (server_id, server_name, engine, db_name) (up{job="unidash_db"}) == 0
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Database exporter down'
+          summary: '{{ $labels.server_name }}: the agent is not answering for its {{ $labels.engine }} database'
+          description: 'Prometheus has not been able to scrape the {{ $labels.engine }} database page from the agent on {{ $labels.server_name }} for 5 minutes, though the machine answers. Nothing is known about the database meanwhile. Usually the database is listed in UniDash under a name the agent''s agent.json does not have; the agent''s log on the host says (agent/README.md, "Databases").'
+
+      # Postgres counts its sessions by state and database; their sum against
+      # max_connections. MySQL says both outright. SQL Server has no rule:
+      # windows_exporter publishes its user connections but not the ceiling
+      # they are measured against (the `user connections` setting, 0 meaning
+      # 32,767 by default), and a count with no limit cannot be "near" it.
+      # Each ratio is taken per address first, so both halves of it come
+      # from one scrape.
+      - alert: DatabaseConnectionsNearLimit
+        expr: |
+          max by (server_id, server_name, engine, db_name) (
+            sum by (server_id, server_name, engine, db_name, instance) (pg_stat_activity_count{job="unidash_db"})
+              / max by (server_id, server_name, engine, db_name, instance) (pg_settings_max_connections{job="unidash_db"})
+            or
+            mysql_global_status_threads_connected{job="unidash_db"} / mysql_global_variables_max_connections{job="unidash_db"}
+          ) > 0.85
+          and on (server_id) unidash_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Database connections near the limit'
+          summary: '{{ $labels.server_name }}: {{ $labels.engine }}{{ with $labels.db_name }} ({{ . }}){{ end }} is using {{ $value | humanizePercentage }} of its connections'
+          description: 'Over 85% of max_connections have been in use for 10 minutes. The next clients past the limit are refused. Usually a pool sized too large for the server, or connections opened and never closed.'
+          value: '{{ $value | humanizePercentage }}'
+          threshold: '85%'
+
+      # How far a replica is behind its primary. Postgres: pg_replication_lag_
+      # seconds, 0 on a primary and on a replica that has replayed everything
+      # it received. MySQL: Seconds_Behind_Master - or Seconds_Behind_Source,
+      # on a server that answers only SHOW REPLICA STATUS (8.4 and later), so
+      # both names are read. Five minutes behind for five minutes: a replica
+      # catching up after a burst of writes crosses the line and comes back.
+      - alert: DatabaseReplicationLag
+        expr: |
+          max by (server_id, server_name, engine, db_name) (
+            pg_replication_lag_seconds{job="unidash_db"}
+            or mysql_slave_status_seconds_behind_master{job="unidash_db"}
+            or mysql_slave_status_seconds_behind_source{job="unidash_db"}
+          ) > 300
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Replica behind'
+          summary: '{{ $labels.server_name }}: {{ $labels.engine }}{{ with $labels.db_name }} ({{ . }}){{ end }} replica is {{ $value | humanizeDuration }} behind'
+          description: 'This replica has been more than 5 minutes behind its primary for 5 minutes. Reads from it are that stale, and a failover to it now would lose that much.'
+          value: '{{ $value | humanizeDuration }}'
+          threshold: '5m'
+
+      # The lag rule's blind spot on MySQL: a replica whose replication has
+      # STOPPED reports its lag as NULL, the exporter skips a value it cannot
+      # parse, and the lag series simply disappears. The two thread flags
+      # say it outright (Yes/No, published as 1/0; Replica_* on 8.4).
+      - alert: DatabaseReplicationStopped
+        expr: |
+          max by (server_id, server_name, engine, db_name) (
+            mysql_slave_status_slave_io_running{job="unidash_db"} == 0
+            or mysql_slave_status_slave_sql_running{job="unidash_db"} == 0
+            or mysql_slave_status_replica_io_running{job="unidash_db"} == 0
+            or mysql_slave_status_replica_sql_running{job="unidash_db"} == 0
+          )
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Replication stopped'
+          summary: '{{ $labels.server_name }}: {{ $labels.engine }}{{ with $labels.db_name }} ({{ . }}){{ end }} replication has stopped'
+          description: 'A replication thread on this replica has not been running for 5 minutes, so it is falling further behind with every write on the primary. `SHOW REPLICA STATUS\G` on the replica names the error (Last_IO_Error, Last_SQL_Error).'
+
+      # A transaction or query that has been running for ten minutes - the
+      # same line UniDashDatabaseLongTransaction draws for UniDash's own
+      # database, for the same reasons: it holds back vacuum (or the purge,
+      # on InnoDB) and may hold the locks everything else queues behind.
+      #
+      # Postgres: the oldest open transaction per session state, which counts
+      # a session "idle in transaction" - the worst kind, doing nothing while
+      # holding everything. pg_dump holds one transaction for the length of a
+      # dump and autovacuum a long one on a big table, both by design, so both
+      # are left out. MySQL: the processlist collector publishes a count and
+      # a total age per command and state, not the oldest - so the average
+      # age of the running queries. The agent reads it with a 600-second
+      # floor, which makes that the average of only the queries
+      # already ten minutes old: over the line whenever there is one at all
+      # (0/0 when there is none, which compares false). SQL Server: its own
+      # counter of the longest-running transaction.
+      - alert: DatabaseLongRunningQuery
+        expr: |
+          max by (server_id, server_name, engine, db_name) (
+            pg_stat_activity_max_tx_duration{job="unidash_db", application_name!="pg_dump", backend_type!~"autovacuum.*"}
+            or mysql_info_schema_processlist_seconds{job="unidash_db", command="query"}
+              / mysql_info_schema_processlist_threads{job="unidash_db", command="query"}
+            or label_replace(windows_mssql_transactions_longest_transaction_running_seconds, "engine", "mssql", "", "")
+          ) > 600
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Long-running transaction'
+          summary: '{{ $labels.server_name }}: a {{ $labels.engine }} transaction has been running for over 10 minutes'
+          description: 'A transaction on {{ $labels.engine }}{{ with $labels.db_name }} ({{ . }}){{ end }} has been open for over 10 minutes. It may hold locks that other work is waiting behind. Postgres: `SELECT pid, usename, state, now() - xact_start AS age, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start;` names it. MySQL: `SHOW FULL PROCESSLIST`. SQL Server: `sys.dm_tran_active_transactions`.'
+          threshold: '10m'
+
+      # Sessions WAITING on a lock, not locks held: a busy application holds
+      # thousands of locks correctly, and the count of them says nothing. A
+      # wait normally lasts milliseconds; more than five sessions waiting at
+      # every evaluation for five minutes is a queue behind one holder.
+      # Postgres: sessions whose wait_event_type is Lock. MySQL: InnoDB row
+      # lock waits in progress. SQL Server: blocked processes.
+      - alert: DatabaseLocksHigh
+        expr: |
+          max by (server_id, server_name, engine, db_name) (
+            sum by (server_id, server_name, engine, db_name, instance) (pg_stat_activity_count{job="unidash_db", wait_event_type="Lock"})
+            or mysql_global_status_innodb_row_lock_current_waits{job="unidash_db"}
+            or label_replace(windows_mssql_genstats_blocked_processes, "engine", "mssql", "", "")
+          ) > 5
+          and on (server_id) unidash_active
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Sessions waiting on locks'
+          summary: '{{ $labels.server_name }}: {{ $value }} {{ $labels.engine }} sessions are waiting on locks'
+          description: 'More than 5 sessions on {{ $labels.engine }}{{ with $labels.db_name }} ({{ . }}){{ end }} have been waiting for a lock for 5 minutes - a queue behind whichever transaction holds it, usually one that is also long-running (DatabaseLongRunningQuery).'
+          value: '{{ $value }}'
+          threshold: '5'
+
+      # A deadlock is resolved by the database cancelling one of the two
+      # transactions - a write that failed. One is an application bug worth a
+      # look; a steady stream is an outage in slow motion. Deadlocks a minute,
+      # over ten-minute windows, for fifteen minutes. MySQL has no status
+      # variable for them; InnoDB counts them in innodb_metrics
+      # (lock_deadlocks, on by default), which the agent reads. MariaDB also
+      # has Innodb_deadlocks in its global status.
+      - alert: DatabaseDeadlocks
+        expr: |
+          max by (server_id, server_name, engine, db_name) (
+            sum by (server_id, server_name, engine, db_name, instance) (rate(pg_stat_database_deadlocks{job="unidash_db"}[10m]))
+            or rate(mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total{job="unidash_db"}[10m])
+            or rate(mysql_global_status_innodb_deadlocks{job="unidash_db"}[10m])
+            or label_replace(sum by (server_id, server_name, instance) (rate(windows_mssql_locks_deadlocks{resource!="_Total"}[10m])), "engine", "mssql", "", "")
+          ) * 60 > 0
+          and on (server_id) unidash_active
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Database deadlocks'
+          summary: '{{ $labels.server_name }}: {{ $labels.engine }} is deadlocking ({{ $value | printf "%.2f" }} a minute)'
+          description: 'Deadlocks have been happening on {{ $labels.engine }}{{ with $labels.db_name }} ({{ . }}){{ end }} for 15 minutes; each one cancelled a transaction. The database log names the two statements (Postgres logs every deadlock; MySQL: `SHOW ENGINE INNODB STATUS`, "LATEST DETECTED DEADLOCK").'
+          value: '{{ $value | printf "%.2f" }}/min'
+          threshold: '0'
+
+      # SQL Server's memory, in its two classic counters. Page life
+      # expectancy is how long a page stays in the buffer pool before being
+      # pushed out: under five minutes, the server is reading from disk what
+      # it just had in memory. The buffer cache hit ratio is the share of
+      # page reads served from memory. windows_exporter 0.31.8 publishes the
+      # ratio's two raw counters (hits and lookups - its docs name a single
+      # _hit_ratio series the code does not emit), so the ratio is taken here.
+      - alert: SQLServerPageLifeExpectancyLow
+        expr: |
+          min by (server_id, server_name, mssql_instance) (windows_mssql_bufman_page_life_expectancy_seconds) < 300
+          and on (server_id) unidash_active
+        for: 15m
+        labels:
+          severity: warning
+          engine: mssql
+        annotations:
+          title: 'SQL Server memory pressure'
+          summary: '{{ $labels.server_name }}: SQL Server pages last {{ $value | humanizeDuration }} in memory'
+          description: 'Page life expectancy on {{ $labels.mssql_instance }} has been under 5 minutes for 15 minutes: the buffer pool is too small for the working set, and pages are read from disk again and again. More memory for SQL Server (max server memory), or a query scanning far more than it should.'
+          value: '{{ $value | humanizeDuration }}'
+          threshold: '5m'
+
+      - alert: SQLServerBufferCacheHitRatioLow
+        expr: |
+          min by (server_id, server_name, mssql_instance) (
+            windows_mssql_bufman_buffer_cache_hits / windows_mssql_bufman_buffer_cache_lookups
+          ) < 0.9
+          and on (server_id) unidash_active
+        for: 15m
+        labels:
+          severity: warning
+          engine: mssql
+        annotations:
+          title: 'SQL Server cache misses'
+          summary: '{{ $labels.server_name }}: SQL Server serves {{ $value | humanizePercentage }} of reads from memory'
+          description: 'The buffer cache hit ratio on {{ $labels.mssql_instance }} has been under 90% for 15 minutes; an OLTP server normally sits above 99%. Read with SQLServerPageLifeExpectancyLow - both say the buffer pool is too small for what is being asked of it.'
+          value: '{{ $value | humanizePercentage }}'
+          threshold: '90%'
+
+      # Backups. None of these exporters knows when a database was last
+      # backed up, so the backup job says so itself: its last line writes
+      #   unidash_database_backup_timestamp_seconds{db_name="orders"} <unix time>
+      # into the host's textfile collector (agents/README.md, "Databases",
+      # has the one-liner), and the fleet scrape carries it with the
+      # machine's labels. 26 hours for a nightly backup, as BackupStale
+      # allows UniDash's own: one missed run plus slack. A host that never
+      # writes the file has no series and never fires - this is ready for
+      # the day a backup script publishes it.
+      - alert: DatabaseBackupStale
+        expr: |
+          time() - max by (server_id, server_name, db_name) (unidash_database_backup_timestamp_seconds) > 26 * 3600
+          and on (server_id) unidash_active
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          title: 'Database backup stale'
+          summary: '{{ $labels.server_name }}: the last backup of {{ $labels.db_name }} is {{ $value | humanizeDuration }} old'
+          description: 'The backup job for {{ $labels.db_name }} on {{ $labels.server_name }} last reported success {{ $value | humanizeDuration }} ago; a nightly backup should never be older than 26 hours. Check the backup job''s log on the host - the timestamp is written only when it succeeds.'
+          value: '{{ $value | humanizeDuration }}'
+          threshold: '26h'

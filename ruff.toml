@@ -1,0 +1,54 @@
+# Python lint and format settings.
+#
+# Deliberately narrow. This codebase carries long explanatory comments on
+# purpose - they are the reason a reader can follow why a rule exists - so the
+# line length is generous and the docstring rules that would fight that style
+# are off. What is kept is the set that catches mistakes rather than opinions:
+# undefined names, unused imports, shadowed builtins, bare excepts, and the
+# security checks that matter for a service handling credentials.
+
+line-length = 100
+target-version = "py313"
+
+[lint]
+# Mistakes, not preferences. Deliberately NOT "UP" (pyupgrade): it wanted 127
+# rewrites of `Optional[X]` to `X | None` and a dozen of `timezone.utc` to
+# `UTC`, which are opinions about a codebase that works. A linter that fails
+# 185 times the day it is introduced is a red pipeline nobody reads, and the
+# rules that catch real problems get lost behind the ones that do not.
+select = [
+  "E",    # pycodestyle errors
+  "F",    # pyflakes: undefined names, unused imports
+  "B",    # bugbear: likely bugs rather than style
+  "S",    # bandit: the security checks
+  # A `# noqa` that suppresses nothing. Each one is a claim that a rule fires
+  # here and that somebody decided it was fine; when the rule never fires -
+  # it is not enabled, or the code changed - the claim is false, and it hides
+  # the next real finding on that line.
+  "RUF100",
+]
+# NOT "I" (import order). backend/tests/_env.py sets the environment the app
+# reads at import time, so every test file imports it BEFORE `from app import
+# ...` - and its own docstring says so. isort sorts `app` above `tests` and
+# would quietly move that line, which does not fail the linter, fails the
+# suite. The ordering here is load-bearing, so it is not a machine's to decide.
+ignore = [
+  "E501",  # line length is handled by the formatter, and comments run long here
+  "B008",  # FastAPI's Depends() in a default argument is the framework's idiom
+  "S101",  # assert is how the tests assert
+]
+
+[lint.per-file-ignores]
+# A test suite is allowed to do things a service is not, and these are the
+# things: sign in with known-weak fixtures, carry an address like 0.0.0.0 - or
+# a container path like /tmp, read out of docker-compose.yml - as DATA to check,
+# reach into private module state to reset it between cases, and assert that
+# something - anything - was raised where the point of the case is that the
+# call did not succeed.
+"backend/tests/*" = ["S104", "S105", "S106", "S107", "S108", "SLF001", "B017"]
+
+# Settings for `ruff format`, which CI does NOT run: adopting it would
+# restyle 42 of the 51 backend files at once. Kept here so that choosing to
+# adopt it is a one-line change to the Jenkinsfile rather than a new decision.
+[format]
+quote-style = "double"

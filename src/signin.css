@@ -1,0 +1,343 @@
+/* The sign-in page (components/SignInPage.jsx). Aurora Glass tokens only, so
+   it wears the same palette as the dashboard behind it. System fonts: the
+   Content-Security-Policy allows fonts from 'self' alone. */
+
+.signin-page {
+  --pad: clamp(16px, 6vw, 72px);
+  position: relative;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: auto 1fr auto auto;
+  gap: 20px;
+  padding: clamp(20px, 4vw, 40px) var(--pad);
+  overflow: hidden;
+  color: var(--text);
+  background:
+    radial-gradient(70% 60% at 85% 10%, rgba(125, 211, 252, 0.09), transparent 70%),
+    radial-gradient(60% 55% at 10% 100%, rgba(167, 139, 250, 0.1), transparent 70%),
+    var(--bg);
+}
+
+/* Its own band, edge to edge, below the sentence - never behind the fields. */
+.signin-trace {
+  display: block;
+  width: calc(100% + 2 * var(--pad));
+  height: clamp(110px, 19vh, 180px);
+  margin-inline: calc(-1 * var(--pad));
+  pointer-events: none;
+}
+
+.signin-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.signin-wordmark {
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -0.2px;
+}
+
+.signin-core {
+  align-self: center;
+  display: grid;
+  gap: clamp(18px, 3vw, 30px);
+  /* Room for the password line and its button on one row at desktop widths
+     now that the fields have a fixed size. */
+  max-width: 1180px;
+}
+
+/* up{fleet="crimson"} → ?  - a query whose answer needs an account. */
+.signin-query {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 2px;
+  font: 500 clamp(13px, 1.6vw, 16px) / 1.4 var(--mono);
+  color: var(--text-faint);
+}
+.signin-query .q-metric { color: var(--info); }
+.signin-query .q-label { color: var(--text-dim); }
+.signin-query .q-value { color: var(--ok); }
+.signin-query .q-arrow { margin: 0 10px; color: var(--text-faint); }
+.signin-query .q-unknown {
+  color: var(--warn);
+  font-weight: 700;
+  animation: signin-blink 1.6s steps(1) infinite;
+}
+.signin-query .q-hint { margin-left: 12px; color: var(--text-faint); }
+
+@keyframes signin-autofill {
+  from { opacity: 1; }
+  to { opacity: 1; }
+}
+
+@keyframes signin-blink {
+  50% { opacity: 0.25; }
+}
+
+/* The sentence. Its words are the labels; the fields sit inside the line. */
+.signin-sentence {
+  display: grid;
+  gap: 0.18em;
+  font-size: clamp(30px, 5.2vw, 60px);
+  font-weight: 700;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+  color: var(--text);
+}
+
+.s-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1em 0.32em;
+}
+
+.s-line label {
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
+.s-field {
+  box-sizing: border-box;
+  font: inherit;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-bottom: 3px solid var(--border-strong);
+  border-radius: 0;
+  padding: 0 0.06em 0.02em;
+  min-width: 4ch;
+  max-width: 100%;
+  transition: border-color 0.15s ease;
+}
+.s-field::placeholder {
+  color: var(--border-strong);
+  opacity: 1;
+}
+.s-field:focus {
+  outline: none;
+  border-bottom-color: var(--accent);
+}
+.s-field:focus-visible {
+  outline: none;
+  border-bottom-color: var(--accent);
+  box-shadow: 0 3px 0 0 var(--accent);
+}
+.s-field--pass {
+  letter-spacing: 0.08em;
+}
+/* Our own toggle replaces Edge's built-in eye, which sits tiny inside this
+   large field and stops working once the browser has autofilled it. */
+.s-field--pass::-ms-reveal {
+  display: none;
+}
+/* The password field and its eye, as one box: the eye rides inside the
+   field's right end, over room the field leaves for it, and the underline
+   runs beneath both. The box takes the field's place in the sentence, so
+   the line wraps exactly as it did before the eye. */
+.s-pass {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
+.s-pass .s-field--pass {
+  padding-right: 1em;
+}
+.s-pass .s-reveal {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.s-reveal {
+  display: inline-grid;
+  place-items: center;
+  /* In ems of the sentence it sits in, so it grows and shrinks with the
+     words around it rather than staying small beside 60px type. */
+  padding: 0.1em;
+  font-size: 0.7em;
+  line-height: 0;
+  color: var(--text-faint);
+  background: none;
+  border: 0;
+  border-radius: 0.14em;
+  cursor: pointer;
+}
+/* The eye (Icons.jsx EyeIcon). Each state has its own blink keyframes, so
+   swapping the state swaps the animation's name and the blink plays again
+   on every click, in either direction. */
+.eye-ball {
+  transform-origin: 12px 14px;
+  animation: eye-blink-a 280ms ease-in-out;
+}
+.eye--open .eye-ball {
+  animation-name: eye-blink-b;
+}
+.eye-pupil {
+  transform-origin: 12px 14px;
+  transition: transform 220ms ease;
+}
+.eye--open .eye-pupil {
+  transform: scale(0.6);
+}
+.eye-slash {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  transition: stroke-dashoffset 260ms ease 60ms;
+}
+.eye--open .eye-slash {
+  stroke-dashoffset: 0;
+}
+@keyframes eye-blink-a {
+  45% { transform: scaleY(0.1); }
+}
+@keyframes eye-blink-b {
+  45% { transform: scaleY(0.1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .eye-ball,
+  .eye--open .eye-ball {
+    animation: none;
+  }
+  .eye-pupil,
+  .eye-slash {
+    transition: none;
+  }
+}
+/* Edge's reveal button: a soft square behind the glyph on hover, darker
+   while pressed - no outline. The focus ring stays, for the keyboard. */
+.s-reveal:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.s-reveal:active {
+  background: var(--surface-2);
+}
+.s-reveal:focus-visible {
+  color: var(--text);
+  outline: 1px solid var(--border-strong);
+}
+
+/* A browser's saved-password autofill paints its own box behind the field
+   and previews the value in a small system font until someone interacts.
+   Keep the page's look: the text in the field's own colour, the fill kept
+   off by delaying the background change for as long as anyone will look,
+   and the preview in the field's own type. */
+.s-field:-webkit-autofill,
+.s-field:-webkit-autofill:hover,
+.s-field:-webkit-autofill:focus {
+  /* Starts only in the autofill state: SignInPage listens for it. */
+  animation: signin-autofill 1ms;
+  -webkit-text-fill-color: var(--text);
+  caret-color: var(--text);
+  box-shadow: none;
+  transition: background-color 100000s ease-in-out 0s, border-color 0.15s ease;
+}
+.s-field:-webkit-autofill::first-line {
+  font-family: inherit;
+  font-size: 1em;
+  font-weight: inherit;
+  letter-spacing: inherit;
+}
+.s-field:autofill {
+  background: transparent;
+}
+
+.s-go {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: 0.2em;
+  padding: 0.28em 0.5em 0.28em 0.7em;
+  font: 600 clamp(14px, 1.5vw, 17px) / 1 var(--mono);
+  letter-spacing: 0;
+  color: var(--on-accent);
+  background: var(--ok);
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+.s-go:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.s-go:not(:disabled):hover {
+  transform: translateX(3px);
+}
+.s-go:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.s-go-arrow {
+  font-size: 1.3em;
+  line-height: 1;
+}
+
+/* Errors read like the rest of the page: a status code, then the reason. */
+.signin-status {
+  min-height: 1.6em;
+}
+.s-error,
+.s-note {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  font: 500 14px / 1.5 var(--mono);
+  color: var(--crit);
+}
+.s-note {
+  color: var(--warn);
+}
+.s-code {
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--crit-chip);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-size: 12px;
+}
+.s-note .s-code {
+  background: var(--warn-chip);
+}
+
+.signin-fine {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font: 12.5px / 1.5 var(--mono);
+  color: var(--text-faint);
+}
+
+/* Phone: the fields take the whole line rather than squeezing into it. */
+@media (max-width: 560px) {
+  .s-line {
+    display: grid;
+    gap: 0.12em;
+  }
+  .s-field,
+  .s-pass {
+    width: 100%;
+  }
+  .s-go {
+    justify-self: start;
+    margin: 0.4em 0 0;
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .signin-query .q-unknown { animation: none; }
+  .s-go,
+  .s-field:not(:-webkit-autofill) { transition: none; }
+}

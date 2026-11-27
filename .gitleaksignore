@@ -1,0 +1,2 @@
+# A test fixture, not a secret: the made-up backup key in test_backup_settings.py.
+868ae7b1a16d6cb770a0b700a16c2b7c0a32f8fc:backend/tests/test_backup_settings.py:generic-api-key:149
